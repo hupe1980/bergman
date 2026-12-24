@@ -59,6 +59,7 @@ pub async fn analyze(
         files: FileHealth::default(),
         partitions: Vec::new(),
         unreadable,
+        schema_hazard: super::schema_hazard(metadata),
     };
 
     // Asked before the manifest list is fetched, so an encrypted table costs
@@ -170,6 +171,7 @@ pub async fn analyze(
         files,
         partitions,
         unreadable: None,
+        schema_hazard: super::schema_hazard(metadata),
     })
 }
 

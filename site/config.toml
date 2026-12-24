@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/bergman"
 title = "Bergman"
-description = "A Rust-native maintenance engine for Apache Iceberg. Policy-driven compaction, snapshot expiration, manifest rewriting and orphan cleanup — one crate, one binary, no JVM."
+description = "Compact small files, expire snapshots, rewrite manifests and remove orphan files in Apache Iceberg tables. One Rust binary, driven by policy. No Spark, no JVM."
 default_language = "en"
 author = "hupe1980"
 
@@ -46,6 +46,36 @@ license = "Apache-2.0 OR MIT"
 
 # The one-line claim the whole site is arranged around.
 tagline = "Iceberg maintenance without the JVM"
+
+# The card a shared link shows, 1200x630.
+og_image = "og.png"
+
+# The questions people search for. Shown on the landing page and published as
+# FAQPage structured data from the same text, so keep the answers plain.
+[[extra.faq]]
+q = "How do I compact Apache Iceberg tables without Spark?"
+a = "Run Bergman, a single Rust binary. Point it at an Iceberg REST catalog, enable compaction for the tables a pattern matches, and run it from cron or as a daemon. It rewrites small files, applies positional deletes, equality deletes and deletion vectors, and commits through the catalog. No Spark, Trino or JVM is involved."
+link = "docs/getting-started/"
+
+[[extra.faq]]
+q = "Which Iceberg catalogs does Bergman work with?"
+a = "Any catalog that speaks the Iceberg REST protocol, such as Apache Polaris, Lakekeeper, Nessie, Unity Catalog and Rustberg, with table files on S3, Google Cloud Storage or Azure. Other catalog protocols, such as Hive or JDBC, are not supported."
+link = "docs/configuration/"
+
+[[extra.faq]]
+q = "Does Bergman support Iceberg format v3?"
+a = "Yes. Format v1, v2 and v3 tables are compacted. On v3, deletion vectors are applied and every row keeps its row id and last-updated sequence number."
+link = "docs/compaction/#format-v3"
+
+[[extra.faq]]
+q = "Is it safe to delete orphan files while writers are running?"
+a = "Bergman only deletes files older than a grace period of at least 24 hours that no retained snapshot references, checks again just before deleting, and stops at a ceiling per run. Orphan removal is off by default, and starts as a dry run when you enable it."
+link = "docs/orphans/"
+
+[[extra.faq]]
+q = "Why is my Iceberg table not being compacted?"
+a = "Run bergman why with the table's name. It prints each measurement, such as the share of small files or the age of the newest file, beside the threshold it has to reach and the setting that says so."
+link = "docs/compaction/#why"
 
 # Order of the documentation sidebar. Pages carry `weight`, and the groups here
 # name which weights belong together.

@@ -177,6 +177,7 @@ impl<S: AuditSink> super::MaintenanceObserver for AuditObserver<S> {
             ctx,
             OperationResult::Succeeded {
                 detail: format!("deleting {} files", paths.len()),
+                changes: Default::default(),
             },
         );
         record.deleted_files = paths.to_vec();
@@ -206,6 +207,7 @@ mod tests {
             reason: "oldest snapshot is 30d old".into(),
             result: OperationResult::Succeeded {
                 detail: "8 snapshots".into(),
+                changes: Default::default(),
             },
             took: std::time::Duration::from_secs(3),
             deleted_files: vec![],

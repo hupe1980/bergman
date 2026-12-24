@@ -20,11 +20,12 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
 use crate::error::{Error, Result};
 use crate::obs::{MaintenanceObserver, OperationContext};
-use crate::ops::delete::{Deletion, announce_and_delete, withhold_beyond};
+use crate::ops::delete::{Deletion, Doomed, announce_and_delete, withhold_beyond};
 use crate::ops::reachability::{self, ReachableSet};
 use crate::ops::{MAX_COMMIT_ATTEMPTS, OpEnv, retry_delay};
-use crate::plan::OperationResult;
+use crate::plan::{Changes, OperationResult};
 use crate::policy::{EffectiveSnapshots, TableRef};
+use crate::util::human_bytes;
 
 /// Expire snapshots, and optionally delete what that orphans.
 pub async fn run(
@@ -101,11 +102,16 @@ pub async fn run(
     let mut detail = format!("{removed} snapshots expired");
     if settings.delete_files.value && !cleanup {
         detail.push_str(
-            ", file cleanup skipped: it needs the reachable set, and this table's              manifests cannot be read",
+            ", file cleanup skipped: it needs the reachable set, and this table's \
+             manifests cannot be read",
         );
     }
     if cleanup {
-        detail.push_str(&format!(", {} files deleted", deletion.deleted));
+        detail.push_str(&format!(
+            ", {} files deleted ({})",
+            deletion.deleted,
+            human_bytes(deletion.deleted_bytes)
+        ));
         if deletion.withheld > 0 {
             // Not a loss: what the ceiling withholds is now unreferenced by
             // every retained snapshot, which is precisely what the orphan
@@ -120,7 +126,15 @@ pub async fn run(
         }
     }
 
-    Ok(OperationResult::Succeeded { detail })
+    Ok(OperationResult::Succeeded {
+        detail,
+        changes: Changes {
+            snapshots_expired: Some(removed as u64),
+            files_deleted: cleanup.then_some(deletion.deleted as u64),
+            bytes_deleted: cleanup.then_some(deletion.deleted_bytes),
+            ..Default::default()
+        },
+    })
 }
 
 /// Commit the expiration, retrying on conflict.
@@ -219,27 +233,29 @@ async fn delete_now_unreachable(
     let after = reachability::compute(updated, concurrency).await?;
     let location = updated.metadata().location();
 
-    let mut doomed: Vec<String> = Vec::new();
+    let mut doomed: Vec<Doomed> = Vec::new();
     // `metadata_json` is deliberately absent. Expiring snapshots does not drop
     // entries from the metadata log — `write.metadata.previous-versions-max`
     // does, on the catalog's own schedule — so a `metadata.json` that leaves
     // the log leaves it *between* Bergman's before and after readings, and
     // deleting on that basis would race the catalog for a file it still owns.
     // The orphan scanner reclaims them, with its grace period.
-    for path in before
+    let sized = |(path, bytes): (&String, &u64)| (path.clone(), Some(*bytes));
+    let candidates = before
         .data_files
         .iter()
-        .chain(before.metadata_files.iter())
-        .chain(before.statistics_files.iter())
-    {
-        if after.contains(path) {
+        .map(sized)
+        .chain(before.metadata_files.iter().map(|(p, b)| (p.clone(), *b)))
+        .chain(before.statistics_files.iter().map(sized));
+    for (path, bytes) in candidates {
+        if after.contains(&path) {
             continue;
         }
         // Containment is re-checked per file even though these paths came out
         // of the table's own metadata. A table whose location was changed after
         // files were written can legitimately reference files outside it, and
         // deleting those would destroy data this table does not own.
-        if !reachability::is_inside(location, path) {
+        if !reachability::is_inside(location, &path) {
             tracing::warn!(
                 table = %table_ref,
                 file = %path,
@@ -247,7 +263,7 @@ async fn delete_now_unreachable(
             );
             continue;
         }
-        doomed.push(path.clone());
+        doomed.push(Doomed { path, bytes });
     }
 
     if doomed.is_empty() {

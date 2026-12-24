@@ -1,0 +1,28 @@
+# Bergman
+
+> A maintenance engine for Apache Iceberg tables, written in Rust. It compacts small files with their delete files applied, rewrites manifests, expires snapshots and removes orphan files, driven by a declarative policy. One binary and one library crate; no JVM, Spark or Trino.
+
+- Catalogs: any that speaks the Iceberg REST protocol. Storage: S3, Google Cloud Storage, Azure.
+- Iceberg format v1, v2 and v3, Parquet data files only.
+- Install: `brew install hupe1980/tap/bergman`, `cargo install bergman`, or `ghcr.io/hupe1980/bergman`.
+- `bergman inspect`, `plan`, `why` and `policy` only read. `bergman run` and `bergman daemon` write.
+
+## Docs
+
+- [Getting started](https://hupe1980.github.io/bergman/docs/getting-started/): install, connect a catalog, read what is wrong with your tables
+- [Status](https://hupe1980.github.io/bergman/docs/status/): what is supported and what is refused, with reasons
+- [Policies](https://hupe1980.github.io/bergman/docs/policies/): how each setting is resolved
+- [Configuration](https://hupe1980.github.io/bergman/docs/configuration/): every key in `bergman.toml`
+- [Compaction](https://hupe1980.github.io/bergman/docs/compaction/): triggers, file groups, delete files, schema changes, format v3
+- [Snapshots](https://hupe1980.github.io/bergman/docs/snapshots/): expiration and file cleanup
+- [Orphan files](https://hupe1980.github.io/bergman/docs/orphans/): the checks before a file is deleted
+- [Operating](https://hupe1980.github.io/bergman/docs/operating/): cron, daemon, credentials, audit log, metrics, Grafana dashboard
+- [Library](https://hupe1980.github.io/bergman/docs/library/): embedding the engine in a Rust service
+- [Architecture](https://hupe1980.github.io/bergman/docs/architecture/): the commit model
+- [Rustberg](https://hupe1980.github.io/bergman/docs/rustberg/): using it with the Rustberg catalog
+
+## Optional
+
+- [Source](https://github.com/hupe1980/bergman)
+- [Changelog](https://github.com/hupe1980/bergman/blob/main/CHANGELOG.md)
+- [API reference](https://docs.rs/bergman)

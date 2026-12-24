@@ -4,10 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-{#- Every page describes *itself*. `title` and `description` are not globals —
-    they hang off `page` or `section` — and reading them bare made all sixteen
-    pages emit the site's title, the site's description and the site's canonical
-    URL. To a search engine that is one page duplicated sixteen times. -#}
+{#- Every page describes itself: `title` and `description` hang off `page` or
+    `section`, never the bare names. -#}
 {%- if page -%}
   {%- set page_title = page.title -%}
   {%- set page_desc = page.description | default(value=config.description) -%}
@@ -25,8 +23,11 @@
   {%- set page_url = config.base_url ~ "/" -%}
   {%- set is_doc = false -%}
 {%- endif -%}
+{%- set home = config.base_url ~ "/" -%}
+{%- set software_id = home ~ "#software" -%}
+{%- set og_image = get_url(path=config.extra.og_image, trailing_slash=false) -%}
 
-<title>{% if is_doc %}{{ page_title }} · {{ config.title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}</title>
+<title>{% if is_doc %}{{ page_title }} · {{ config.title }} for Apache Iceberg{% else %}{{ config.title }} — Apache Iceberg maintenance without the JVM{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
 <link rel="canonical" href="{{ page_url }}">
 {% block robots %}{% endblock robots %}
@@ -36,11 +37,14 @@
 <meta property="og:title" content="{{ page_title }}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ page_url }}">
-<meta property="og:image" content="{{ get_url(path=config.extra.og_image, trailing_slash=false) }}">
+<meta property="og:image" content="{{ og_image }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Bergman — {{ config.extra.tagline }}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ page_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
-<meta name="twitter:image" content="{{ get_url(path=config.extra.og_image, trailing_slash=false) }}">
+<meta name="twitter:image" content="{{ og_image }}">
 
 <link rel="icon" href="{{ get_url(path='favicon.svg', trailing_slash=false) }}" type="image/svg+xml">
 <link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml', trailing_slash=false) }}">
@@ -52,43 +56,74 @@
 {# Structured data. Generated from the same front matter the visible page uses,
    so the two cannot drift: a search engine reads exactly what a reader does. #}
 <script type="application/ld+json">
-{%- if page %}
+{%- if is_doc %}
 {
   "@context": "https://schema.org",
-  "@type": "TechArticle",
-  "headline": {{ page.title | json_encode }},
-  "description": {{ page.description | default(value=config.description) | json_encode }},
-  "url": {{ page.permalink | json_encode }},
-  "inLanguage": "en",
-  "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode }}, "url": {{ config.base_url | json_encode }} },
-  "about": { "@type": "SoftwareApplication", "name": "Bergman", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS, Windows" },
-  "breadcrumb": {
-    "@type": "BreadcrumbList",
-    "itemListElement": [
-      { "@type": "ListItem", "position": 1, "name": "Bergman", "item": {{ config.base_url | json_encode }} },
-      { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ config.base_url | json_encode }} },
-      { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode }} }
-    ]
-  }
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": {{ page_title | json_encode | safe }},
+      "description": {{ page_desc | json_encode | safe }},
+      "url": {{ page_url | json_encode | safe }},
+      "image": {{ og_image | json_encode | safe }},
+      "inLanguage": "en",
+      "author": { "@type": "Organization", "name": "Bergman", "url": {{ home | json_encode | safe }} },
+      "isPartOf": { "@type": "WebSite", "name": "Bergman", "url": {{ home | json_encode | safe }} },
+      "about": { "@id": {{ software_id | json_encode | safe }} }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": "Bergman", "item": {{ home | json_encode | safe }} },
+        { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ get_url(path="@/docs/_index.md") | json_encode | safe }} }
+        {%- if page %},
+        { "@type": "ListItem", "position": 3, "name": {{ page_title | json_encode | safe }}, "item": {{ page_url | json_encode | safe }} }
+        {%- endif %}
+      ]
+    }
+  ]
 }
 {%- else %}
 {
   "@context": "https://schema.org",
   "@graph": [
     {
+      "@type": "SoftwareApplication",
+      "@id": {{ software_id | json_encode | safe }},
+      "name": "Bergman",
+      "description": {{ config.description | json_encode | safe }},
+      "url": {{ home | json_encode | safe }},
+      "image": {{ og_image | json_encode | safe }},
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "downloadUrl": "{{ config.extra.repo | safe }}/releases",
+      "sameAs": [{{ config.extra.repo | json_encode | safe }}, "https://crates.io/crates/bergman"],
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    },
+    {
       "@type": "SoftwareSourceCode",
       "name": "Bergman",
-      "description": {{ config.description | json_encode }},
-      "codeRepository": {{ config.extra.repo | json_encode }},
+      "codeRepository": {{ config.extra.repo | json_encode | safe }},
       "programmingLanguage": "Rust",
-      "license": "https://www.apache.org/licenses/LICENSE-2.0",
-      "url": {{ config.base_url | json_encode }}
+      "targetProduct": { "@id": {{ software_id | json_encode | safe }} }
     },
     {
       "@type": "WebSite",
-      "name": {{ config.title | json_encode }},
-      "url": {{ config.base_url | json_encode }},
-      "description": {{ config.description | json_encode }}
+      "name": "Bergman",
+      "url": {{ home | json_encode | safe }}
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- for f in config.extra.faq %}
+        {
+          "@type": "Question",
+          "name": {{ f.q | json_encode | safe }},
+          "acceptedAnswer": { "@type": "Answer", "text": {{ f.a | json_encode | safe }} }
+        }{% if not loop.last %},{% endif %}
+        {%- endfor %}
+      ]
     }
   ]
 }
@@ -149,7 +184,7 @@
       <a href="{{ get_url(path='@/docs/_index.md') }}">Documentation</a>
       <a href="{{ config.extra.repo }}" rel="noopener">Source</a>
       <a href="{{ config.extra.repo }}/issues" rel="noopener">Issues</a>
-      <a href="{{ config.extra.repo }}/blob/main/LICENSE" rel="noopener">License</a>
+      <a href="{{ config.extra.repo }}/blob/main/LICENSE-APACHE" rel="noopener">License</a>
     </nav>
   </div>
 </footer>

@@ -56,6 +56,17 @@ let report = bergman.run(&plan).await?;
 
 Any subset is safe; per-table order is preserved.
 
+`why(&table)` says why each operation is or is not planned for one table, with
+the measurements as data ([`TableWhy`](https://docs.rs/bergman/latest/bergman/plan/index.html)).
+`plan_rewriting_all(pattern)` plans a [rewrite of every file](@/docs/compaction.md#rewrite-all).
+
+What a run did is in the report as numbers, per operation and in total:
+
+```rust
+let changes = report.changes();
+tracing::info!(reclaimed = ?changes.bytes_deleted, rewritten = ?changes.data_bytes_written);
+```
+
 A plan may carry **notes**: work the policy asked for that a table cannot
 receive, with the reason — an [encrypted table](@/docs/compaction.md#what-is-refused),
 a non-Parquet one, a partition under a superseded spec. Surface them:
@@ -125,7 +136,12 @@ struct Metrics(prometheus_client::registry::Registry);
 
 #[async_trait::async_trait]
 impl MaintenanceObserver for Metrics {
-    async fn operation_finished(&self, ctx: OperationContext<'_>, result: &OperationResult) {
+    async fn operation_finished(
+        &self,
+        ctx: OperationContext<'_>,
+        result: &OperationResult,
+        elapsed: Duration,
+    ) {
         self.record(ctx.table, ctx.kind, result);
     }
 }

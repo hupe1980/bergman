@@ -113,6 +113,21 @@ enum Command {
         /// Only these operations. Repeat or comma-separate for several.
         #[arg(long, value_enum, value_delimiter = ',')]
         only: Vec<OperationArg>,
+
+        /// Have compaction rewrite every settled file, not only those a trigger
+        /// selects. See `bergman run --help`.
+        #[arg(long, requires = "table")]
+        rewrite_all: bool,
+    },
+
+    /// Say why each operation is, or is not, planned for one table. Reads only.
+    ///
+    /// Every measurement, the threshold it was held against, and the layer
+    /// that set the threshold. The answer comes from the evaluation `plan`
+    /// makes, so the two cannot disagree.
+    Why {
+        /// The table, as `catalog.namespace.table`.
+        table: String,
     },
 
     /// Execute maintenance.
@@ -136,6 +151,15 @@ enum Command {
         /// and dropping an operation only ever makes the others do less.
         #[arg(long, value_enum, value_delimiter = ',')]
         only: Vec<OperationArg>,
+
+        /// Have compaction rewrite every settled file, not only those a trigger
+        /// selects.
+        ///
+        /// To apply a new sort order or codec to files already at target size,
+        /// or to replace files whose metadata is wrong. Running it twice
+        /// rewrites twice, so it needs `--table`; the byte budget still holds.
+        #[arg(long, requires = "table")]
+        rewrite_all: bool,
     },
 
     /// Run maintenance repeatedly until stopped.
@@ -279,17 +303,27 @@ pub async fn main() -> Result<()> {
             render::inspect(&health, cli.format)
         }
 
-        Command::Plan { table, only } => {
-            let plan = plan_for(&bergman, table.as_deref(), &only).await?;
+        Command::Plan {
+            table,
+            only,
+            rewrite_all,
+        } => {
+            let plan = plan_for(&bergman, table.as_deref(), &only, rewrite_all).await?;
             render::plan(&plan, cli.format)
+        }
+
+        Command::Why { table } => {
+            let why = bergman.why(&parse_table_ref(&table)?).await?;
+            render::why(&why, cli.format)
         }
 
         Command::Run {
             dry_run,
             table,
             only,
+            rewrite_all,
         } => {
-            let plan = plan_for(&bergman, table.as_deref(), &only).await?;
+            let plan = plan_for(&bergman, table.as_deref(), &only, rewrite_all).await?;
             if dry_run {
                 return render::plan(&plan, cli.format);
             }
@@ -449,8 +483,10 @@ async fn plan_for(
     bergman: &Bergman,
     pattern: Option<&str>,
     only: &[OperationArg],
+    rewrite_all: bool,
 ) -> Result<MaintenancePlan> {
     let mut plan = match pattern {
+        Some(pattern) if rewrite_all => bergman.plan_rewriting_all(pattern).await?,
         Some(pattern) => bergman.plan_matching(pattern).await?,
         None => bergman.plan().await?,
     };
@@ -608,6 +644,7 @@ mod tests {
         assert!(Cli::try_parse_from(["bergman", "plan", "--table", "prod.db.*"]).is_ok());
         assert!(Cli::try_parse_from(["bergman", "run", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["bergman", "run", "--table", "prod.db.*"]).is_ok());
+        assert!(Cli::try_parse_from(["bergman", "why", "prod.db.t"]).is_ok());
         assert!(Cli::try_parse_from(["bergman", "policy", "lint"]).is_ok());
         assert!(Cli::try_parse_from(["bergman", "daemon"]).is_ok());
         assert!(Cli::try_parse_from(["bergman", "daemon", "--interval", "15m"]).is_ok());
@@ -692,6 +729,17 @@ mod tests {
         assert_eq!(plural(1, "catalog"), "1 catalog");
         assert_eq!(plural(0, "rule"), "0 rules");
         assert_eq!(plural(3, "rule"), "3 rules");
+    }
+
+    #[test]
+    fn rewriting_everything_has_to_name_the_tables() {
+        for command in ["plan", "run"] {
+            assert!(Cli::try_parse_from(["bergman", command, "--rewrite-all"]).is_err());
+            assert!(
+                Cli::try_parse_from(["bergman", command, "--rewrite-all", "--table", "prod.db.t"])
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

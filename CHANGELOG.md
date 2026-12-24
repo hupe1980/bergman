@@ -5,6 +5,58 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Bergman is pre-1.0: **breaking changes land in minor versions**, each with a migration note.
 
+## [0.6.0] — 2026-12-24
+
+**Upgrade if you compact.** Two defects in 0.5.0 and earlier could make compaction lose or hide data
+without an error. Check the tables you have compacted:
+
+- **Schema changed, then compacted.** If columns were dropped or reordered and the table was compacted
+  before anything else wrote to it, values of two columns of the same type may have been exchanged.
+  Rewriting does not undo that. Roll the table back to the snapshot before that compaction while it is
+  retained, and compact again.
+- **Strings or binary values longer than 64 bytes.** A filter on such a column may miss rows. The data
+  is intact: `bergman run --table <table> --only compact --rewrite-all` writes the files again with
+  correct bounds.
+
+**Breaking:** `OperationResult::Succeeded` gains `changes`. A compaction in which no group could be
+rewritten is `Conflicted`, `Refused` or `Failed` instead of `NoOp`, so `bergman run` can exit `2` where
+it exited `0`; an orphan removal that could delete nothing it tried to is `Failed`. `PlanContext` and
+`Operation` gain `rewrite_all`, `TableHealth` gains `schema_hazard`, `UneventfulReason` gains
+`Settling`. `ops::delete` takes `Doomed` (path and size) instead of a path, and the `ReachableSet` maps
+carry sizes. `obs::DeletionLabels` is now `WorkLabels`. A 0.5.0 `bergman.toml` parses unchanged.
+
+### Added
+
+- **`bergman why <table>`** (`Bergman::why`) shows, for every operation, each measurement beside the
+  threshold it was held against and the layer that set it. `bergman plan` names tables whose
+  compaction keeps waiting because they are still being written.
+- **`--rewrite-all`** on `plan` and `run` (`Bergman::plan_rewriting_all`) rewrites every settled file
+  of the tables `--table` names, to apply a new sort order or codec, or to replace wrong metadata.
+- **What maintenance did, as numbers**: files and bytes read, written and deleted, delete files
+  retired, manifests merged and snapshots expired, in the run report, the audit log and `/metrics`.
+- **A Grafana dashboard**, `packaging/grafana/bergman.json`.
+- `write.metadata.metrics.default` and `write.metadata.metrics.column.*` are honoured.
+- A file sorted by the table's declared order records its `sort_order_id`.
+
+### Fixed
+
+- **Compaction after a schema change could write values into the wrong column**
+  ([#5](https://github.com/hupe1980/bergman/issues/5)). Files are read under the current schema and
+  field ids are compared before anything is written. Changes `iceberg` 0.11.0 reads back wrongly are
+  refused by name.
+- **Column bounds could exclude values the file holds**
+  ([#6](https://github.com/hupe1980/bergman/issues/6)), which hid rows from filtered reads.
+- Compaction after a column was added or widened failed on every group and reported a no-op.
+- Orphan removal reported the size of everything it found as deleted, including what it had kept.
+- A namespace's first failure is an increase in `bergman_operations_total` rather than a new series,
+  which `increase()` cannot see.
+- The PromQL examples in the operating guide named metrics without their `_total` suffix.
+
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9 (RUSTSEC-2026-0592) and
+  `parquet` 58.4.2 (RUSTSEC-2026-0595).
+
 ## [0.5.0] — 2026-11-20
 
 **Breaking:** `obs::router`, `obs::router_with_events` and `obs::serve` take a `sched::StatusBoard`
@@ -200,6 +252,7 @@ Initial release. Table health analysis, snapshot expiration with file cleanup,
 orphan-file removal, manifest rewriting, and compaction with delete-file
 application — as one crate, one binary, and a library, on `iceberg-rust`.
 
+[0.6.0]: https://github.com/hupe1980/bergman/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/bergman/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/bergman/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/bergman/compare/v0.2.0...v0.3.0

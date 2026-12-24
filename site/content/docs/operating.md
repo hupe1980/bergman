@@ -1,6 +1,6 @@
 +++
 title = "Operating"
-description = "Running Bergman as a cron job, wiring credentials, reading the audit trail, and what the exit codes mean."
+description = "Run Bergman as a Kubernetes CronJob or a daemon: sizing, credentials, exit codes, the audit trail, Prometheus metrics and the Grafana dashboard."
 weight = 10
 +++
 `bergman run` performs one cycle and exits, so it fits a scheduler you already
@@ -335,8 +335,13 @@ Append-only JSON Lines, flushed per record:
 {"at":"2026-08-23T02:14:07Z","run_id":"6f2c…","table":"prod.analytics.events",
  "operation":"expire-snapshots","matched_rule":"prod.analytics.*",
  "reason":"oldest snapshot is 34d old (> 7d), 61 snapshots retained",
- "result":{"result":"succeeded","detail":"58 snapshots expired, 12043 files deleted"}}
+ "result":{"result":"succeeded","detail":"58 snapshots expired, 12043 files deleted",
+           "changes":{"snapshots_expired":58,"files_deleted":12043,"bytes_deleted":91268055040}}}
 ```
+
+`changes` holds what the operation did, taken from what it committed and
+deleted, never from the plan's estimate. A figure an operation does not have is
+absent rather than zero.
 
 Every record names the rule that matched and the measurement that fired.
 Deletion manifests carry the complete file list and are written **before** the
@@ -345,6 +350,10 @@ first delete.
 ```bash
 # What was deleted last night?
 jq -r 'select(.deleted_files) | .deleted_files[]' /var/log/bergman.jsonl
+
+# How much storage did each table give back?
+jq -r 'select(.result.changes.bytes_deleted) | "\(.table)\t\(.result.changes.bytes_deleted)"' \
+  /var/log/bergman.jsonl
 
 # What needs attention?
 jq -c 'select(.result.result == "failed" or .result.result == "refused")' /var/log/bergman.jsonl
@@ -393,9 +402,15 @@ bergman daemon --metrics-addr 0.0.0.0:9090
 
 | Metric | Labels | What it is |
 |---|---|---|
-| `bergman_operations` | catalog, namespace, operation, outcome | Operations, counted by how they ended |
+| `bergman_operations_total` | catalog, namespace, operation, outcome | Operations, counted by how they ended |
 | `bergman_operation_duration_seconds` | catalog, namespace, operation, outcome | How long each took |
-| `bergman_files_deletion_announced` | catalog, namespace, operation | Files a deletion was announced for, counted *before* the first delete |
+| `bergman_files_deletion_announced_total` | catalog, namespace, operation | Files a deletion was announced for, counted *before* the first delete |
+| `bergman_data_files_read_total`, `bergman_data_read_bytes_total` | catalog, namespace, operation | Data files a rewrite replaced, and their size |
+| `bergman_data_files_written_total`, `bergman_data_written_bytes_total` | catalog, namespace, operation | Data files a rewrite added, and their size |
+| `bergman_delete_files_retired_total` | catalog, namespace, operation | Delete files and deletion vectors tables no longer carry |
+| `bergman_manifests_merged_total` | catalog, namespace, operation | Manifests a manifest rewrite did away with |
+| `bergman_snapshots_expired_total` | catalog, namespace, operation | Snapshots expired |
+| `bergman_files_deleted_total`, `bergman_deleted_bytes_total` | catalog, namespace, operation | Files removed from storage, and their size. Manifest lists carry no recorded size and count towards the first only |
 
 `outcome` is `succeeded`, `no-op`, `refused`, `conflicted` or `failed`. Only
 `failed` and `refused` need attention; `conflicted` is maintenance yielding to a
@@ -403,11 +418,20 @@ writer.
 
 ```promql
 # Something needs looking at.
-sum by (namespace, operation) (rate(bergman_operations{outcome=~"failed|refused"}[1h])) > 0
+sum by (namespace, operation) (increase(bergman_operations_total{outcome=~"failed|refused"}[1h])) > 0
 
 # Losing to writers repeatedly — the window is probably wrong.
-sum by (namespace) (rate(bergman_operations{outcome="conflicted"}[6h])) > 0.5
+sum by (namespace) (increase(bergman_operations_total{outcome="conflicted"}[6h])) > 5
 ```
+
+### Grafana dashboard {#grafana}
+
+[`packaging/grafana/bergman.json`](https://github.com/hupe1980/bergman/tree/main/packaging)
+shows what needs attention, operations by outcome, duration, the data rewritten,
+and what each namespace got back. Import it under **Dashboards → New → Import**
+and pick your Prometheus data source.
+
+### Labels
 
 > [!IMPORTANT]
 > **There is no `table` label**, and no rule label: a series per table would

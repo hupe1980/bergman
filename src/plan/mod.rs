@@ -13,9 +13,12 @@
 
 mod planner;
 mod report;
+mod why;
 
+pub(crate) use planner::evaluate;
 pub use planner::{PlanContext, plan_table};
-pub use report::{OperationOutcome, OperationResult, RunReport, TableOutcome};
+pub use report::{Changes, OperationOutcome, OperationResult, RunReport, TableOutcome};
+pub use why::{Evidence, Explanation, Measure, TableWhy, Verdict};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -69,6 +72,9 @@ pub enum UneventfulReason {
     },
     /// Policy matched, but no trigger fired.
     Healthy,
+    /// Compaction is due, and every partition it is due for is still being
+    /// written. A table that never pauses for `min_file_age` stays here.
+    Settling,
     /// The table has never been written to.
     Empty,
     /// The table could not be examined.
@@ -124,6 +130,10 @@ pub struct Operation {
     /// operations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<crate::health::PartitionKey>,
+    /// Whether a rewrite takes every file of its targets rather than the ones
+    /// whose size or deletes call for it (see [`PlanContext::rewrite_all`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite_all: bool,
     /// What it is expected to change.
     pub estimate: Estimate,
 }
@@ -366,6 +376,7 @@ mod tests {
                 files: FileHealth::default(),
                 partitions: Vec::new(),
                 unreadable: None,
+                schema_hazard: None,
             },
             policy: effective,
             operations: ops
@@ -374,6 +385,7 @@ mod tests {
                     kind,
                     reason: "test".into(),
                     targets: Vec::new(),
+                    rewrite_all: false,
                     estimate: Estimate {
                         input_bytes,
                         ..Default::default()

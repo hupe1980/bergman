@@ -187,7 +187,37 @@ impl TestTable {
         )
     }
 
+    /// An unpartitioned table with columns of the caller's choosing, for tests
+    /// where the schema is the subject. Pairs with [`Self::write_columns`],
+    /// [`Self::evolve`] and [`read_by_field_id`].
+    pub fn with_schema(
+        schema: iceberg::spec::Schema,
+        format: iceberg::spec::FormatVersion,
+        properties: &[(&str, &str)],
+    ) -> Result<Self> {
+        Self::build_schema_in(
+            schema,
+            format,
+            iceberg::spec::SortOrder::unsorted_order(),
+            properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            tempfile::tempdir().expect("temp dir"),
+        )
+    }
+
     fn build_in(
+        format: iceberg::spec::FormatVersion,
+        sort_order: iceberg::spec::SortOrder,
+        properties: HashMap<String, String>,
+        dir: tempfile::TempDir,
+    ) -> Result<Self> {
+        Self::build_schema_in(Self::schema(), format, sort_order, properties, dir)
+    }
+
+    fn build_schema_in(
+        schema: iceberg::spec::Schema,
         format: iceberg::spec::FormatVersion,
         sort_order: iceberg::spec::SortOrder,
         properties: HashMap<String, String>,
@@ -196,7 +226,7 @@ impl TestTable {
         let location = format!("file://{}", dir.path().display());
 
         let metadata = TableMetadataBuilder::new(
-            Self::schema(),
+            schema,
             UnboundPartitionSpec::builder().build(),
             sort_order,
             location,
@@ -1413,6 +1443,89 @@ pub async fn read_lineage(table: &Table) -> Result<Vec<(i32, Option<i64>, Option
                 (!row_ids.is_null(i)).then(|| row_ids.value(i)),
                 (!seqs.is_null(i)).then(|| seqs.value(i)),
             ));
+        }
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+impl TestTable {
+    /// Append one data file holding these columns, in the current schema's order.
+    pub async fn write_columns(&self, columns: Vec<arrow::array::ArrayRef>) -> Result<()> {
+        let table = self.table();
+        let metadata = table.metadata();
+        let arrow = iceberg::arrow::schema_to_arrow_schema(metadata.current_schema())?;
+        let batch = RecordBatch::try_new(Arc::new(arrow), columns).expect("batch");
+        let rolling = RollingFileWriterBuilder::new(
+            ParquetWriterBuilder::new(Default::default(), metadata.current_schema().clone()),
+            1 << 30,
+            self.file_io.clone(),
+            DefaultLocationGenerator::new(metadata)?,
+            DefaultFileNameGenerator::new(
+                "columns".into(),
+                Some(uuid::Uuid::new_v4().to_string()),
+                iceberg::spec::DataFileFormat::Parquet,
+            ),
+        );
+        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
+        writer.write(batch).await?;
+        self.append(writer.close().await?).await
+    }
+
+    /// Replace the current schema, as an `ALTER TABLE` does: no snapshot is made.
+    pub async fn evolve(&self, schema: iceberg::spec::Schema) -> Result<()> {
+        use bergman::commit::TableCommitter;
+        self.committer
+            .commit(
+                &self.ident,
+                vec![],
+                vec![
+                    iceberg::TableUpdate::AddSchema { schema },
+                    iceberg::TableUpdate::SetCurrentSchema { schema_id: -1 },
+                ],
+                fixture_ctx(),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// Every row under the table's **current** schema, each value looked up by field
+/// id, sorted. A scan answers under the snapshot's schema, so a column the
+/// snapshot has not seen yet reads as `NULL`.
+pub async fn read_by_field_id(table: &Table) -> Result<Vec<String>> {
+    use futures::StreamExt;
+
+    let schema = table.metadata().current_schema().clone();
+    let mut stream = table.scan().build()?.to_arrow().await?;
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        for row in 0..batch.num_rows() {
+            let values: Vec<String> = schema
+                .as_struct()
+                .fields()
+                .iter()
+                .map(|field| {
+                    let id = field.id.to_string();
+                    let column = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .position(|f| f.metadata().get("PARQUET:field_id") == Some(&id));
+                    let value = column.map_or_else(String::new, |c| {
+                        arrow::util::display::array_value_to_string(batch.column(c), row)
+                            .expect("displayable")
+                    });
+                    let value = if value.is_empty() {
+                        "NULL".into()
+                    } else {
+                        value
+                    };
+                    format!("{}={value}", field.name)
+                })
+                .collect();
+            rows.push(values.join(" "));
         }
     }
     rows.sort();

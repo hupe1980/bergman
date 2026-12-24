@@ -35,6 +35,7 @@
 //!    under the current spec; claiming it replaces files partitioned
 //!    differently would mis-file every row in it.
 
+mod manifest_entry;
 mod rewrite;
 mod writer;
 
@@ -52,7 +53,7 @@ use crate::health::PartitionKey as HealthPartitionKey;
 use crate::obs::{MaintenanceObserver, OperationContext};
 use crate::ops::reachability::normalize;
 use crate::ops::{MAX_COMMIT_ATTEMPTS, OpEnv, TableLoader, retry_delay};
-use crate::plan::OperationResult;
+use crate::plan::{Changes, OperationResult};
 use crate::policy::{EffectiveCompaction, SortColumn, TableRef};
 use crate::util::human_bytes;
 
@@ -86,6 +87,35 @@ struct CompactOutcome {
     bytes_written: u64,
     // Groups skipped, with the reason.
     skipped: Vec<String>,
+    // Why the first group that did not land did not.
+    failure: Option<Failure>,
+}
+
+/// What stopped a group, worst last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Failure {
+    /// The table moved.
+    Conflict,
+    /// Bergman declined.
+    Refused,
+    /// Something broke.
+    Error,
+}
+
+impl CompactOutcome {
+    /// Record a group, or the dangling-delete pass, that did not land.
+    fn skip(&mut self, what: &str, error: &Error) {
+        let failure = match error {
+            e if e.is_replan() => Failure::Conflict,
+            Error::Refused { .. } => Failure::Refused,
+            _ => Failure::Error,
+        };
+        self.failure = self.failure.max(Some(failure));
+        self.skipped.push(match failure {
+            Failure::Conflict => format!("{what}: {error}; will replan next cycle"),
+            _ => format!("{what}: {error}"),
+        });
+    }
 }
 
 /// The inputs every group of one compaction run shares.
@@ -171,6 +201,18 @@ impl TableState {
     }
 }
 
+/// The same scan task read under `schema`, projecting its top-level columns.
+///
+/// A scan plans under the current *snapshot's* schema, and a schema change makes
+/// no snapshot: until the next write, that is not the schema the rewrite writes
+/// under. Reading under the write schema has the reader resolve every column by
+/// field id, so a dropped column is dropped rather than written as its
+/// neighbour.
+fn under_schema(task: &FileScanTask, schema: &iceberg::spec::SchemaRef) -> Result<FileScanTask> {
+    let ids = schema.as_struct().fields().iter().map(|f| f.id).collect();
+    rebuild(task, schema.clone(), task.deletes().to_vec(), ids)
+}
+
 /// The same scan task with a different delete list and projection.
 ///
 /// `FileScanTask` is immutable and validated on construction, so a task that
@@ -183,6 +225,15 @@ pub(crate) fn retask(
     deletes: Vec<iceberg::scan::FileScanTaskDeleteFile>,
     project_field_ids: Vec<i32>,
 ) -> Result<FileScanTask> {
+    rebuild(task, task.schema_ref(), deletes, project_field_ids)
+}
+
+fn rebuild(
+    task: &FileScanTask,
+    schema: iceberg::spec::SchemaRef,
+    deletes: Vec<iceberg::scan::FileScanTaskDeleteFile>,
+    project_field_ids: Vec<i32>,
+) -> Result<FileScanTask> {
     FileScanTask::builder()
         .with_file_size_in_bytes(task.file_size_in_bytes())
         .with_start(task.start())
@@ -192,7 +243,7 @@ pub(crate) fn retask(
         .with_data_sequence_number(task.data_sequence_number())
         .with_data_file_path(task.data_file_path().to_string())
         .with_data_file_format(task.data_file_format())
-        .with_schema(task.schema_ref())
+        .with_schema(schema)
         .with_project_field_ids(project_field_ids)
         .with_predicate(task.predicate().cloned())
         .with_deletes(deletes)
@@ -217,6 +268,8 @@ struct Settings {
     /// Together they decide which of a partition's files are read at all.
     small: u64,
     large: u64,
+    /// Whether every file is read, whatever its size.
+    rewrite_all: bool,
 }
 
 impl Settings {
@@ -229,7 +282,8 @@ impl Settings {
     /// conservative — a delete-triggered partition offers all its files — and
     /// this narrows that to the files a rewrite actually improves.
     fn is_eligible(&self, task: &FileScanTask) -> bool {
-        !task.deletes().is_empty()
+        self.rewrite_all
+            || !task.deletes().is_empty()
             || task.file_size_in_bytes() < self.small
             || task.file_size_in_bytes() > self.large
     }
@@ -298,11 +352,30 @@ impl std::fmt::Display for FileGroup {
     }
 }
 
-/// Compact the partitions a plan identified.
+/// Compact the partitions a plan identified, rewriting the files whose size or
+/// deletes call for it.
 pub async fn run(
     env: &OpEnv<'_>,
     settings: &EffectiveCompaction,
     partitions: &[HealthPartitionKey],
+) -> Result<OperationResult> {
+    compact(env, settings, partitions, false).await
+}
+
+/// The same, rewriting **every** file of those partitions.
+pub async fn run_all(
+    env: &OpEnv<'_>,
+    settings: &EffectiveCompaction,
+    partitions: &[HealthPartitionKey],
+) -> Result<OperationResult> {
+    compact(env, settings, partitions, true).await
+}
+
+async fn compact(
+    env: &OpEnv<'_>,
+    settings: &EffectiveCompaction,
+    partitions: &[HealthPartitionKey],
+    rewrite_all: bool,
 ) -> Result<OperationResult> {
     let table = env.table;
     let table_ref = env.table_ref();
@@ -318,6 +391,10 @@ pub async fn run(
     // data. A table whose manifests are encrypted is refused by name here as
     // well as in the planner.
     env.require_readable_manifests("compact")?;
+
+    if let Some(hazard) = crate::health::schema_hazard(metadata) {
+        return Err(Error::refused("compact", table_ref, hazard));
+    }
 
     // Iceberg's data file formats are Parquet, Avro and ORC. Bergman handles
     // Parquet and only Parquet, in both directions: upstream's `ArrowReader`
@@ -353,6 +430,7 @@ pub async fn run(
         max_input_files: settings.max_input_files.value,
         small: settings.small_file_threshold(),
         large: settings.large_file_threshold(),
+        rewrite_all,
     };
 
     // Checked before anything is read: a typo in a policy should cost a
@@ -424,15 +502,9 @@ pub async fn run(
                 }
             }
             Ok(None) => {}
-            Err(e) if e.is_replan() => {
-                consecutive_failures += 1;
-                outcome
-                    .skipped
-                    .push(format!("{group}: {e}; will replan next cycle"));
-            }
             Err(e) => {
                 consecutive_failures += 1;
-                outcome.skipped.push(format!("{group}: {e}"));
+                outcome.skip(&group.to_string(), &e);
             }
         }
 
@@ -465,10 +537,7 @@ pub async fn run(
     // up after a rewrite that could not retire a shared delete file at the time.
     match job.drop_dangling_deletes().await {
         Ok(count) => outcome.dangling_deletes_removed = count,
-        Err(e) if e.is_replan() => outcome
-            .skipped
-            .push(format!("dangling deletes: {e}; will replan next cycle")),
-        Err(e) => outcome.skipped.push(format!("dangling deletes: {e}")),
+        Err(e) => outcome.skip("dangling deletes", &e),
     }
 
     Ok(describe(&outcome))
@@ -477,12 +546,16 @@ pub async fn run(
 /// Turn an outcome into the line an operator reads.
 fn describe(outcome: &CompactOutcome) -> OperationResult {
     if outcome.groups == 0 && outcome.dangling_deletes_removed == 0 {
-        let detail = if outcome.skipped.is_empty() {
-            "nothing left to compact".to_string()
-        } else {
-            format!("nothing was rewritten: {}", outcome.skipped.join("; "))
+        let why = format!("nothing was rewritten: {}", outcome.skipped.join("; "));
+        // A table whose every group fails is not a table with nothing to do.
+        return match outcome.failure {
+            None => OperationResult::NoOp {
+                detail: "nothing left to compact".into(),
+            },
+            Some(Failure::Conflict) => OperationResult::Conflicted { detail: why },
+            Some(Failure::Refused) => OperationResult::Refused { reason: why },
+            Some(Failure::Error) => OperationResult::Failed { error: why },
         };
-        return OperationResult::NoOp { detail };
     }
 
     let mut parts = Vec::new();
@@ -507,11 +580,25 @@ fn describe(outcome: &CompactOutcome) -> OperationResult {
         ));
     }
     if !outcome.skipped.is_empty() {
-        parts.push(format!("{} groups skipped", outcome.skipped.len()));
+        parts.push(format!(
+            "{} groups skipped ({})",
+            outcome.skipped.len(),
+            outcome.skipped[0]
+        ));
     }
 
     OperationResult::Succeeded {
         detail: parts.join(", "),
+        changes: Changes {
+            data_files_read: Some(outcome.files_removed as u64),
+            data_bytes_read: Some(outcome.bytes_read),
+            data_files_written: Some(outcome.files_written as u64),
+            data_bytes_written: Some(outcome.bytes_written),
+            delete_files_retired: Some(
+                (outcome.deletes_retired + outcome.dangling_deletes_removed) as u64,
+            ),
+            ..Default::default()
+        },
     }
 }
 
@@ -524,14 +611,15 @@ struct GroupStats {
     bytes_written: u64,
 }
 
-/// Plan every live data file in the table.
+/// Plan every live data file in the table, to be read under its current schema.
 async fn plan_all(table: &Table) -> Result<Vec<FileScanTask>> {
     let scan = table.scan().build()?;
     let mut stream = scan.plan_files().await?;
+    let schema = table.metadata().current_schema();
 
     let mut tasks = Vec::new();
     while let Some(task) = stream.next().await {
-        tasks.push(task?);
+        tasks.push(under_schema(&task?, schema)?);
     }
     Ok(tasks)
 }
@@ -674,7 +762,8 @@ impl Job<'_> {
     /// of those would be read and written back byte for byte.
     fn worth_rewriting(&self, chunk: &[&FileScanTask]) -> bool {
         !chunk.is_empty()
-            && (chunk.len() > 1
+            && (self.settings.rewrite_all
+                || chunk.len() > 1
                 || has_deletes(chunk)
                 || chunk
                     .iter()
@@ -1208,6 +1297,7 @@ mod tests {
             max_input_files,
             small: 768,
             large: 1843,
+            rewrite_all: false,
         }
     }
 

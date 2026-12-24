@@ -57,11 +57,22 @@ impl FileDeleter for iceberg::io::FileIO {
 // `ObjectStore` has `FileDeleter` as a supertrait, so `&dyn ObjectStore`
 // upcasts to `&dyn FileDeleter` directly.
 
+/// One file on a kill list.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Doomed {
+    /// Where it is.
+    pub path: String,
+    /// How large it is, where the listing or the metadata says.
+    pub bytes: Option<u64>,
+}
+
 /// What one deletion pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Deletion {
     /// How many objects were removed.
     pub deleted: usize,
+    /// The size of the removed ones, counting those whose size is known.
+    pub deleted_bytes: u64,
     /// How many could not be, and remain as a leak.
     pub failed: usize,
     /// How many the per-run ceiling left for the next pass.
@@ -72,7 +83,7 @@ pub struct Deletion {
 ///
 /// Separate from [`announce_and_delete`] so it happens *before* the audit record is
 /// written: the record must name what will actually be deleted.
-pub fn withhold_beyond(doomed: &mut Vec<String>, ceiling: usize) -> usize {
+pub fn withhold_beyond(doomed: &mut Vec<Doomed>, ceiling: usize) -> usize {
     if doomed.len() <= ceiling {
         return 0;
     }
@@ -90,19 +101,20 @@ pub async fn announce_and_delete(
     deleter: &dyn FileDeleter,
     observer: &dyn MaintenanceObserver,
     ctx: OperationContext<'_>,
-    doomed: &[String],
+    doomed: &[Doomed],
     concurrency: usize,
 ) -> Deletion {
     if doomed.is_empty() {
         return Deletion::default();
     }
 
-    observer.deleting_files(ctx, doomed).await;
+    let paths: Vec<String> = doomed.iter().map(|d| d.path.clone()).collect();
+    observer.deleting_files(ctx, &paths).await;
 
-    let results: Vec<bool> = stream::iter(doomed)
-        .map(|path| async move {
+    let results: Vec<Option<u64>> = stream::iter(doomed)
+        .map(|Doomed { path, bytes }| async move {
             match deleter.delete(path).await {
-                Ok(()) => true,
+                Ok(()) => Some(bytes.unwrap_or(0)),
                 Err(e) => {
                     tracing::warn!(
                         table = %ctx.table,
@@ -110,7 +122,7 @@ pub async fn announce_and_delete(
                         error = %e,
                         "file could not be deleted; it remains as a leak"
                     );
-                    false
+                    None
                 }
             }
         })
@@ -118,9 +130,10 @@ pub async fn announce_and_delete(
         .collect()
         .await;
 
-    let deleted = results.iter().filter(|ok| **ok).count();
+    let deleted = results.iter().flatten().count();
     Deletion {
         deleted,
+        deleted_bytes: results.iter().flatten().sum(),
         failed: results.len() - deleted,
         withheld: 0,
     }
@@ -130,9 +143,18 @@ pub async fn announce_and_delete(
 mod tests {
     use super::*;
 
+    fn list(n: usize) -> Vec<Doomed> {
+        (0..n)
+            .map(|i| Doomed {
+                path: i.to_string(),
+                bytes: None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_list_within_the_ceiling_is_untouched() {
-        let mut doomed = vec!["a".to_string(), "b".to_string()];
+        let mut doomed = list(2);
         assert_eq!(withhold_beyond(&mut doomed, 10), 0);
         assert_eq!(doomed.len(), 2);
     }
@@ -143,14 +165,14 @@ mod tests {
         // "everything deleted" while leaving most of the garbage in place —
         // and, far worse, would hide that something produced far more deletions
         // than a healthy table ever does.
-        let mut doomed: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+        let mut doomed = list(10);
         assert_eq!(withhold_beyond(&mut doomed, 4), 6);
-        assert_eq!(doomed, vec!["0", "1", "2", "3"]);
+        assert_eq!(doomed, list(4));
     }
 
     #[test]
     fn a_list_exactly_at_the_ceiling_withholds_nothing() {
-        let mut doomed: Vec<String> = (0..4).map(|i| i.to_string()).collect();
+        let mut doomed = list(4);
         assert_eq!(withhold_beyond(&mut doomed, 4), 0);
         assert_eq!(doomed.len(), 4);
     }

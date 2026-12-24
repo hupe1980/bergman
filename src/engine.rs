@@ -16,7 +16,7 @@ use crate::obs::{MaintenanceObserver, NoopObserver, OperationContext};
 use crate::ops::store::{ObjectStore, OpendalStore};
 use crate::plan::{
     MaintenancePlan, OperationKind, OperationOutcome, OperationResult, PlanContext, RunReport,
-    TableOutcome, TablePlan, Uneventful, UneventfulReason, plan_table,
+    TableOutcome, TablePlan, TableWhy, Uneventful, UneventfulReason, evaluate,
 };
 use crate::policy::{Config, Decision, Policy, TableFacts, TableRef};
 
@@ -269,7 +269,7 @@ impl Bergman {
     /// `run` then executes it. That is what makes `bergman plan` a true preview
     /// rather than a separate code path that might disagree.
     pub async fn plan(&self) -> Result<MaintenancePlan> {
-        self.plan_where(&Selection::All).await
+        self.plan_where(&Selection::All, false).await
     }
 
     /// Plan only the tables a pattern matches.
@@ -281,7 +281,7 @@ impl Bergman {
     pub async fn plan_matching(&self, pattern: &str) -> Result<MaintenancePlan> {
         let matcher = crate::policy::TableMatcher::new(pattern)
             .map_err(|e| Error::policy(format!("{pattern:?}: {e}")))?;
-        self.plan_where(&Selection::Matching(matcher)).await
+        self.plan_where(&Selection::Matching(matcher), false).await
     }
 
     /// Plan only the tables named.
@@ -291,10 +291,86 @@ impl Bergman {
     /// or that no rule matches, are simply absent from the plan.
     pub async fn plan_tables(&self, tables: &[TableRef]) -> Result<MaintenancePlan> {
         let wanted = Selection::Named(tables.iter().cloned().collect());
-        self.plan_where(&wanted).await
+        self.plan_where(&wanted, false).await
     }
 
-    async fn plan_where(&self, selection: &Selection) -> Result<MaintenancePlan> {
+    /// Plan the tables a pattern matches, with compaction rewriting **every**
+    /// file of every settled partition rather than the ones a trigger selects.
+    ///
+    /// For what no trigger can see: applying a new sort order or codec to files
+    /// already at target size, or replacing files whose metadata is wrong. The
+    /// policy still decides whether a table is compacted at all, and the byte
+    /// budget still applies. Repeating it repeats the work.
+    pub async fn plan_rewriting_all(&self, pattern: &str) -> Result<MaintenancePlan> {
+        let matcher = crate::policy::TableMatcher::new(pattern)
+            .map_err(|e| Error::policy(format!("{pattern:?}: {e}")))?;
+        self.plan_where(&Selection::Matching(matcher), true).await
+    }
+
+    /// Say why each operation is, or is not, planned for one table: the
+    /// measurement, the threshold it was held against, and the layer that set
+    /// it. Reads only.
+    ///
+    /// The verdicts come from the evaluation [`Self::plan`] builds its
+    /// operations from, so the two cannot disagree.
+    pub async fn why(&self, table: &TableRef) -> Result<TableWhy> {
+        let catalog = self
+            .catalog_for(table)
+            .ok_or_else(|| Error::config(format!("no catalog named {:?}", table.catalog)))?;
+        let not_maintained = |reason| TableWhy {
+            table: table.clone(),
+            matched_rule: None,
+            not_maintained: Some(reason),
+            operations: Vec::new(),
+            notes: Vec::new(),
+        };
+
+        let now = Utc::now();
+        let (health, decision) = self.examine(catalog, table, now).await?;
+        let policy = match decision {
+            Decision::Unmatched => return Ok(not_maintained(UneventfulReason::Unmatched)),
+            Decision::Skip { pattern } => {
+                return Ok(not_maintained(UneventfulReason::Skipped { pattern }));
+            }
+            Decision::Maintain(policy) => policy,
+        };
+
+        let mut why = evaluate(&health, &policy, self.plan_context(table, false), now)
+            .into_why(table, &policy);
+        if !self.policy.window_is_open(now)
+            && let Some(window) = self.policy.window()
+        {
+            why.notes.push(format!(
+                "nothing runs now: outside the maintenance window {window}"
+            ));
+        }
+        if let Some(budget) = self.policy.limits().max_rewrite_bytes_per_run {
+            why.notes.push(format!(
+                "compaction shares limits.max_rewrite_bytes_per_run ({}) with every other \
+                 table in the cycle, most fragmented first",
+                crate::util::human_bytes(budget)
+            ));
+        }
+        Ok(why)
+    }
+
+    fn plan_context(&self, table: &TableRef, rewrite_all: bool) -> PlanContext {
+        PlanContext {
+            last_orphan_scan: self
+                .orphan_scans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(table)
+                .copied(),
+            rewrite_all,
+        }
+    }
+
+    async fn plan_where(
+        &self,
+        selection: &Selection,
+        rewrite_all: bool,
+    ) -> Result<MaintenancePlan> {
         let now = Utc::now();
         let mut tables = Vec::new();
         let mut uneventful = Vec::new();
@@ -318,7 +394,9 @@ impl Bergman {
                     async move { wanted }
                 })
                 .map(|d| async move {
-                    let outcome = self.examine_for_plan(catalog, &d.table, now).await;
+                    let outcome = self
+                        .examine_for_plan(catalog, &d.table, now, rewrite_all)
+                        .await;
                     (d.table, outcome)
                 })
                 .buffer_unordered(limit)
@@ -508,7 +586,7 @@ impl Bergman {
             // dropped part-way leaves files nothing references — which is what
             // the orphan scanner reclaims — and a commit is one atomic request,
             // so it either happened or did not.
-            let attempt = self.execute(catalog, &table, table_plan, ctx, &operation.targets);
+            let attempt = self.execute(catalog, &table, table_plan, ctx, operation);
             let outcome = match self.policy.limits().operation_timeout {
                 Some(limit) => match tokio::time::timeout(limit, attempt).await {
                     Ok(outcome) => outcome,
@@ -553,7 +631,7 @@ impl Bergman {
         table_plan: &TablePlan,
         ctx: OperationContext<'_>,
         #[cfg_attr(not(feature = "compaction"), allow(unused_variables))]
-        targets: &[crate::health::PartitionKey],
+        operation: &crate::plan::Operation,
     ) -> Result<OperationResult> {
         let now = Utc::now();
         let ident = crate::catalog::to_table_ident(&table_plan.table)?;
@@ -605,7 +683,12 @@ impl Bergman {
             // `plan` displayed rather than re-deciding.
             #[cfg(feature = "compaction")]
             OperationKind::Compact => {
-                crate::ops::compact::run(&env, &table_plan.policy.compaction, targets).await
+                let settings = &table_plan.policy.compaction;
+                if operation.rewrite_all {
+                    crate::ops::compact::run_all(&env, settings, &operation.targets).await
+                } else {
+                    crate::ops::compact::run(&env, settings, &operation.targets).await
+                }
             }
 
             // Planning stays feature-independent: it is pure, and the plan is a
@@ -649,6 +732,7 @@ impl Bergman {
         catalog: &ConnectedCatalog,
         table: &TableRef,
         now: chrono::DateTime<Utc>,
+        rewrite_all: bool,
     ) -> Outcome {
         // A first pass with no table properties: a table no rule matches needs
         // no metadata read at all, which is what keeps a policy scoped to one
@@ -679,21 +763,16 @@ impl Bergman {
             return Outcome::Nothing(UneventfulReason::Healthy);
         };
 
-        let context = PlanContext {
-            last_orphan_scan: self
-                .orphan_scans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(table)
-                .copied(),
-        };
+        let evaluation = evaluate(&health, &policy, self.plan_context(table, rewrite_all), now);
+        let settling = evaluation.is_settling();
 
-        match plan_table(&health, &policy, context, now) {
+        match evaluation.into_plan(&health, &policy) {
             Some(plan) => Outcome::Work(Box::new(plan)),
             // A table with nothing planned is either empty or fine, and those
             // are different situations: "no rule fired" invites a look at the
             // thresholds, "never written to" does not.
             None if health.is_empty() => Outcome::Nothing(UneventfulReason::Empty),
+            None if settling => Outcome::Nothing(UneventfulReason::Settling),
             None => Outcome::Nothing(UneventfulReason::Healthy),
         }
     }

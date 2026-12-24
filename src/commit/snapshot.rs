@@ -254,6 +254,7 @@ impl<'a> SnapshotProducer<'a> {
         // metadata directory for the orphan scanner to clean up.
         self.check_readable()?;
         self.check_lineage(&rewrite.added)?;
+        self.check_schema_history(rewrite)?;
 
         let metadata = self.table.metadata();
         let ident = self.table.identifier().to_string();
@@ -480,6 +481,25 @@ impl<'a> SnapshotProducer<'a> {
                      a new identity",
                     file.file_path()
                 ),
+            )),
+        }
+    }
+
+    /// Refuse to replace data files when the table's schema history says they
+    /// may have been read back wrong ([`crate::health::schema_hazard`]).
+    ///
+    /// Only for a rewrite that both removes and adds: an append read nothing,
+    /// and a removal alone writes nothing back.
+    fn check_schema_history(&self, rewrite: &RewriteFiles) -> Result<()> {
+        if rewrite.removed.is_empty() || rewrite.added.is_empty() {
+            return Ok(());
+        }
+        match crate::health::schema_hazard(self.table.metadata()) {
+            None => Ok(()),
+            Some(hazard) => Err(Error::refused(
+                "rewrite",
+                self.table.identifier().to_string(),
+                hazard,
             )),
         }
     }

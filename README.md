@@ -12,6 +12,7 @@ consumer of the same public API an embedder gets.
 ```bash
 bergman inspect   # 🔍 what is wrong with my tables?     (reads only)
 bergman plan      # 🧭 what would maintenance do, and why? (reads only)
+bergman why TABLE # 🤔 why is nothing happening to this one? (reads only)
 bergman run       # 🛠️ do it
 bergman status    # 📡 what is the daemon doing, and what needs me?
 ```
@@ -110,7 +111,8 @@ its row range; deletion vectors are applied and retired by `(path, offset)`.
 
 🚫 **Refused by name, never guessed at** — in `bergman plan`, the run report and
 `bergman status`: encrypted tables (snapshot expiration still runs), anything but
-Parquet, cross-spec rewrites, and any branch but `main`.
+Parquet, cross-spec rewrites, a schema history upstream's reader gets wrong, and
+any branch but `main`.
 [Status →](https://hupe1980.github.io/bergman/docs/status/)
 
 🧱 Bergman owns its commit layer because `iceberg::Transaction` cannot express a
@@ -126,10 +128,12 @@ the table endpoint, behind a `TableCommitter` trait.
 |---|:--:|---|
 | `bergman inspect` | — | Table health: file counts, sizes, delete ratios, snapshots, manifests |
 | `bergman plan` | — | The operations maintenance would perform, and why — or why not |
+| `bergman why <table>` | — | Each measurement beside the threshold it was held against, and who set it |
 | `bergman run` | ✍️ | Executes the plan |
 | `bergman run --dry-run` | — | Identical to `plan` |
 | `… --table <glob>` | | Scopes `inspect`, `plan` and `run`; an excluded table is never read |
 | `… --only <op>[,<op>]` | | Scopes `plan` and `run` to `compact`, `rewrite-manifests`, `expire-snapshots`, `remove-orphans` |
+| `… --table <glob> --rewrite-all` | | Has `plan` and `run` rewrite every settled file, to apply a new sort order or codec |
 | `bergman daemon` | ✍️ | Runs cycles on schedules, or when told a table changed (`POST /events`, including Lakekeeper CloudEvents) |
 | `bergman status` | — | Asks a running daemon what it is doing; what needs attention comes first |
 | `bergman policy lint` | — | Validates config offline |
@@ -143,7 +147,8 @@ refused, so a scheduler or a check that reads only exit codes still notices.
 📡 A daemon started with `--listen` serves `/metrics`, `/health`, `/status` and
 (with `--events`) `/events`. `bergman status --daemon http://host:9090` reads
 `/status` with no config file and no credentials — point it at a pod from your
-laptop. [Operating →](https://hupe1980.github.io/bergman/docs/operating/)
+laptop. A [Grafana dashboard](packaging/grafana/bergman.json) shows what
+maintenance bought. [Operating →](https://hupe1980.github.io/bergman/docs/operating/)
 
 ---
 
@@ -162,6 +167,8 @@ laptop. [Operating →](https://hupe1980.github.io/bergman/docs/operating/)
 - 🧩 **A rewrite never drops a delete file another file still needs**, and every
   file group's row count must land between a floor and a ceiling taken from
   metadata.
+- 🏷️ **Every value stays in its column.** Columns are read and written by field
+  id, and column bounds are rounded outwards so no reader skips a row.
 - 🔢 **Carried-forward files keep their sequence numbers; manifests keep their
   partition spec; a moved branch keeps its retention.**
 - ⚖️ **Commits are compare-and-swap; a lost one is rebuilt, never re-offered.** A

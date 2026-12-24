@@ -66,7 +66,8 @@
 //! group works, and it spills, so a group is never too large to sort;
 //! **rewriting or scanning an encrypted table**, whose manifests Bergman does
 //! not decrypt (snapshot expiration still runs, since it needs no manifest);
-//! rewriting across a partition-spec change; writing anything but Parquet;
+//! rewriting across a partition-spec change; compacting a table whose schema
+//! history `iceberg` 0.11.0 reads back wrongly; writing anything but Parquet;
 //! any branch but `main`; `OpenTelemetry` export (the library emits
 //! [`tracing`], which an embedder's subscriber can export); and catalog
 //! protocols other than REST.

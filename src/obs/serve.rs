@@ -391,6 +391,7 @@ mod tests {
                 },
                 &OperationResult::Succeeded {
                     detail: "8 expired".into(),
+                    changes: Default::default(),
                 },
                 std::time::Duration::from_secs(1),
             )

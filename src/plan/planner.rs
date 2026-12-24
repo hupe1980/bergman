@@ -4,16 +4,21 @@
 //! something configured, and every operation records both. There is no
 //! heuristic that cannot be printed.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 
-use crate::health::TableHealth;
-use crate::plan::{Estimate, Operation, OperationKind, TablePlan};
-use crate::policy::{EffectivePolicy, OrphanMode};
+use crate::health::{Eligible, PartitionHealth, TableHealth};
+use crate::plan::{
+    Estimate, Evidence, Explanation, Measure, Operation, OperationKind, TablePlan, TableWhy,
+    Verdict,
+};
+use crate::policy::{EffectiveCompaction, EffectivePolicy, OrphanMode, Provenance, TableRef};
 use crate::util::{human_bytes, human_duration};
 
 /// What the caller knows about a table beyond its metadata.
 ///
-/// Only orphan removal needs anything here, and only because it is the one
+/// Orphan removal needs the most here, because it is the one
 /// operation whose cost cannot be judged from metadata: the only way to know
 /// whether a table has orphans is to list its whole location.
 #[derive(Debug, Clone, Copy, Default)]
@@ -28,6 +33,12 @@ pub struct PlanContext {
     /// one extra scan, which is harmless, and persisting it would mean state
     /// that has to survive a crash, which is the thing Bergman does not have.
     pub last_orphan_scan: Option<DateTime<Utc>>,
+    /// Rewrite every data file of every settled partition, whatever its size.
+    ///
+    /// For a change no trigger can see: a new sort order or codec to apply to
+    /// files already at target size, or files whose metadata has to be written
+    /// again.
+    pub rewrite_all: bool,
 }
 
 /// Plan one table.
@@ -43,95 +54,353 @@ pub fn plan_table(
     context: PlanContext,
     now: DateTime<Utc>,
 ) -> Option<TablePlan> {
-    let mut operations = Vec::new();
-    let mut notes = Vec::new();
+    evaluate(health, policy, context, now).into_plan(health, policy)
+}
 
-    // A table with no snapshots has no data to compact, no manifests to
-    // re-pack and no snapshots to expire — but it can still hold files: a
-    // first write that died between staging its data and committing leaves
-    // them under the table location with nothing to reference them, and
-    // nothing but the orphan scanner will ever reclaim them.
-    if health.is_empty() && health.unreadable.is_none() {
-        let op = plan_orphan_removal(health, policy, context, now)?;
-        return Some(TablePlan {
+/// One table, judged once: what the plan does and why it does nothing else are
+/// two readings of this.
+pub(crate) struct Evaluation {
+    findings: Vec<(OperationKind, Finding)>,
+    notes: Vec<String>,
+}
+
+/// What evaluating one operation found.
+struct Finding {
+    partition: Option<String>,
+    evidence: Vec<Evidence>,
+    outcome: Result<Operation, Verdict>,
+}
+
+impl Finding {
+    fn no(verdict: Verdict) -> Self {
+        Self {
+            partition: None,
+            evidence: Vec::new(),
+            outcome: Err(verdict),
+        }
+    }
+
+    fn refused(reason: impl Into<String>) -> Self {
+        Self::no(Verdict::Refused {
+            reason: reason.into(),
+        })
+    }
+
+    fn untriggered(reason: impl Into<String>) -> Self {
+        Self::no(Verdict::NotTriggered {
+            reason: reason.into(),
+        })
+    }
+
+    fn disabled(setting: &str, from: &Provenance) -> Self {
+        Self::no(Verdict::Disabled {
+            setting: setting.into(),
+            from: from.clone(),
+        })
+    }
+}
+
+impl Evaluation {
+    pub(crate) fn into_plan(
+        self,
+        health: &TableHealth,
+        policy: &EffectivePolicy,
+    ) -> Option<TablePlan> {
+        // `evaluate` lists the kinds in the order they must run in; see
+        // `OperationKind`.
+        let operations: Vec<Operation> = self
+            .findings
+            .into_iter()
+            .filter_map(|(_, finding)| finding.outcome.ok())
+            .collect();
+        if operations.is_empty() && self.notes.is_empty() {
+            return None;
+        }
+        Some(TablePlan {
             table: health.table.clone(),
             health: health.clone(),
             policy: Box::new(policy.clone()),
-            operations: vec![op],
-            notes,
-        });
+            operations,
+            notes: self.notes,
+        })
     }
 
-    // A table whose manifests Bergman cannot read — today that means an
-    // encrypted one ([`crate::health::unreadable_reason`]). Everything that
-    // needs a manifest is refused here, by name and once, rather than failing
-    // on an Avro parse error every cycle with `bergman plan` unable to say why.
-    //
-    // Snapshot expiration is deliberately *not* refused: upstream's action
-    // works from `metadata.json` alone, so a table nobody can otherwise
-    // maintain still has its history bounded — which is the most common
-    // Iceberg health problem there is. Its file-cleanup half does need
-    // reachability, and `crate::ops::expire` skips exactly that half and says
-    // so.
-    if let Some(reason) = &health.unreadable {
+    pub(crate) fn into_why(self, table: &TableRef, policy: &EffectivePolicy) -> TableWhy {
+        TableWhy {
+            table: table.clone(),
+            matched_rule: Some(policy.matched_rule.clone()),
+            not_maintained: None,
+            operations: self
+                .findings
+                .into_iter()
+                .map(|(kind, finding)| Explanation {
+                    kind,
+                    partition: finding.partition,
+                    evidence: finding.evidence,
+                    verdict: match finding.outcome {
+                        Ok(op) => Verdict::Planned { reason: op.reason },
+                        Err(verdict) => verdict,
+                    },
+                })
+                .collect(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Whether compaction is due and held back only because every partition it
+    /// is due for is still being written.
+    pub(crate) fn is_settling(&self) -> bool {
+        self.findings.iter().any(|(kind, finding)| {
+            *kind == OperationKind::Compact
+                && matches!(finding.outcome, Err(Verdict::Waiting { .. }))
+        })
+    }
+}
+
+/// Judge every operation for one table.
+pub(crate) fn evaluate(
+    health: &TableHealth,
+    policy: &EffectivePolicy,
+    context: PlanContext,
+    now: DateTime<Utc>,
+) -> Evaluation {
+    let mut notes = Vec::new();
+
+    let (compact, manifests, expire, orphans);
+    if health.is_empty() && health.unreadable.is_none() {
+        // A table with no snapshots has no data to compact, no manifests to
+        // re-pack and no snapshots to expire — but it can still hold files: a
+        // first write that died between staging its data and committing leaves
+        // them under the table location with nothing to reference them, and
+        // nothing but the orphan scanner will ever reclaim them.
+        let never = || Finding::untriggered("the table has never been written to");
+        (compact, manifests, expire) = (never(), never(), never());
+        orphans = plan_orphan_removal(health, policy, context, now);
+    } else if let Some(reason) = &health.unreadable {
+        // A table whose manifests Bergman cannot read — today that means an
+        // encrypted one ([`crate::health::unreadable_reason`]). Everything that
+        // needs a manifest is refused here, by name and once, rather than
+        // failing on an Avro parse error every cycle with `bergman plan` unable
+        // to say why.
+        //
+        // Snapshot expiration is deliberately *not* refused: upstream's action
+        // works from `metadata.json` alone, so a table nobody can otherwise
+        // maintain still has its history bounded — which is the most common
+        // Iceberg health problem there is. Its file-cleanup half does need
+        // reachability, and `crate::ops::expire` skips exactly that half and
+        // says so.
         notes.push(format!(
             "{reason}. Compaction, manifest rewriting and orphan removal are refused; \
              snapshot expiration still runs, metadata-only"
         ));
-        if let Some(op) = plan_expiration(health, policy) {
-            operations.push(op);
-        }
-        if operations.is_empty() {
-            // Still worth a plan entry: the note is the whole point.
-            return Some(TablePlan {
-                table: health.table.clone(),
-                health: health.clone(),
-                policy: Box::new(policy.clone()),
-                operations,
-                notes,
-            });
-        }
+        let refused = || Finding::refused(reason.clone());
+        (compact, manifests, orphans) = (refused(), refused(), refused());
+        expire = plan_expiration(health, policy);
     } else {
-        if let Some(op) = plan_compaction(health, policy, now, &mut notes) {
-            operations.push(op);
-        }
-        if let Some(op) = plan_manifest_rewrite(health, policy) {
-            operations.push(op);
-        }
-        if let Some(op) = plan_expiration(health, policy) {
-            operations.push(op);
-        }
-        if let Some(op) = plan_orphan_removal(health, policy, context, now) {
-            operations.push(op);
-        }
+        compact = plan_compaction(health, policy, context, now, &mut notes);
+        manifests = plan_manifest_rewrite(health, policy);
+        expire = plan_expiration(health, policy);
+        orphans = plan_orphan_removal(health, policy, context, now);
     }
 
-    if operations.is_empty() && notes.is_empty() {
-        return None;
-    }
-
-    // The order the kinds are declared in is the order they must run in; see
-    // `OperationKind`.
-    operations.sort_by_key(|op| op.kind);
-
-    Some(TablePlan {
-        table: health.table.clone(),
-        health: health.clone(),
-        policy: Box::new(policy.clone()),
-        operations,
+    Evaluation {
+        findings: vec![
+            (OperationKind::Compact, compact),
+            (OperationKind::RewriteManifests, manifests),
+            (OperationKind::ExpireSnapshots, expire),
+            (OperationKind::RemoveOrphans, orphans),
+        ],
         notes,
-    })
+    }
+}
+
+/// One partition held against the compaction triggers.
+struct Judged<'a> {
+    partition: &'a PartitionHealth,
+    evidence: Vec<Evidence>,
+    /// What a rewrite of it would read.
+    eligible: Eligible,
+    output_files: usize,
+    /// Why it should be rewritten, if it should.
+    due: Option<String>,
+    /// How near the nearest trigger is, 1 being there. Ranks the partitions
+    /// that did not make it.
+    nearness: f64,
+}
+
+fn judge<'a>(
+    partition: &'a PartitionHealth,
+    settings: &EffectiveCompaction,
+    rewrite_all: bool,
+) -> Judged<'a> {
+    let small_threshold = settings.small_file_threshold();
+    let large_threshold = settings.large_file_threshold();
+    let target = settings.target_file_size.value;
+
+    let small_files = partition.small_file_count(small_threshold);
+    let small_ratio = partition.small_file_ratio(small_threshold);
+    let delete_ratio = partition.delete_ratio();
+
+    // Three independent reasons to rewrite, and they select different sets
+    // of files. Size triggers read only the files whose size is the
+    // problem; the delete trigger reads the whole partition, because a
+    // partition-scoped delete can apply to a file of any size and the
+    // manifests do not say which.
+    let size_eligible = partition.size_eligible(small_threshold, large_threshold);
+
+    let enough_small = small_ratio >= settings.small_file_ratio.value;
+    let enough_input = size_eligible.count >= settings.min_input_files.value;
+    let by_small_files = enough_small && enough_input;
+    // No minimum count: one file that no reader can split is already a
+    // problem, and splitting it is unambiguously worth a commit.
+    let by_oversized = size_eligible.oversized > 0;
+    let by_deletes =
+        delete_ratio >= settings.delete_ratio.value && partition.delete_file_count() > 0;
+
+    // What a rewrite of this partition would actually read — and it must be
+    // a **superset** of what the executor will choose, or `bergman plan`
+    // promises less than `bergman run` does and the cycle's byte budget is
+    // charged for less than it spends.
+    //
+    // The executor reads a file when its size is a problem *or* a delete
+    // applies to it, and it knows which files carry deletes because a
+    // `FileScanTask` names them. The planner reads manifests, which record
+    // delete files but not which data file each one covers — so it cannot
+    // narrow, and must not pretend to.
+    //
+    // The condition is therefore "this partition has any delete file at
+    // all", not "its delete ratio crossed the trigger": a partition holding
+    // a few deletes below the ratio still has at-target files the executor
+    // will rewrite.
+    let eligible = if rewrite_all || partition.delete_file_count() > 0 {
+        partition.all_eligible()
+    } else {
+        size_eligible
+    };
+    let output_files = partition.output_file_estimate(eligible, target);
+
+    let due = if rewrite_all && !eligible.is_empty() {
+        Some(format!(
+            "every file, as asked: {} of them",
+            partition.data_file_count
+        ))
+    } else if by_deletes {
+        Some(format!(
+            "{} of {} rows deleted ({:.0}% ≥ {:.0}%) across {} delete files",
+            partition.delete_record_count,
+            partition.record_count,
+            delete_ratio * 100.0,
+            settings.delete_ratio.value * 100.0,
+            partition.delete_file_count(),
+        ))
+    } else if by_small_files && (by_oversized || output_files < eligible.count) {
+        // Rewriting N files into N files spends I/O to achieve nothing. Without
+        // the second half a table just below the target size would be rewritten
+        // every cycle, forever.
+        //
+        // Not asked of the other two triggers, and for opposite reasons:
+        // splitting an oversized file is *meant* to produce more files than it
+        // consumed, and retiring a delete file is worth a commit however the
+        // file count lands.
+        Some(format!(
+            "{small_files} of {} files below {} ({:.0}% ≥ {:.0}%)",
+            partition.data_file_count,
+            human_bytes(small_threshold),
+            small_ratio * 100.0,
+            settings.small_file_ratio.value * 100.0,
+        ))
+    } else if by_oversized {
+        Some(format!(
+            "{} of {} files above {}, which no reader can split",
+            size_eligible.oversized,
+            partition.data_file_count,
+            human_bytes(large_threshold),
+        ))
+    } else {
+        None
+    };
+
+    let share = |measured: f64, needed: f64| {
+        if needed > 0.0 {
+            (measured / needed).min(1.0)
+        } else {
+            1.0
+        }
+    };
+    let nearness = share(small_ratio, settings.small_file_ratio.value)
+        .min(share(
+            size_eligible.count as f64,
+            settings.min_input_files.value as f64,
+        ))
+        .max(if partition.delete_file_count() > 0 {
+            share(delete_ratio, settings.delete_ratio.value)
+        } else {
+            0.0
+        });
+
+    let largest = partition.file_sizes.last().copied().unwrap_or(0);
+    let evidence = vec![
+        Evidence {
+            what: format!("files below {}", human_bytes(small_threshold)),
+            measured: Measure::Ratio(small_ratio),
+            needed: Measure::Ratio(settings.small_file_ratio.value),
+            met: enough_small,
+            setting: "compaction.trigger.small_file_ratio".into(),
+            from: settings.small_file_ratio.from.clone(),
+        },
+        Evidence {
+            what: "files a rewrite would read".into(),
+            measured: Measure::Count(size_eligible.count as u64),
+            needed: Measure::Count(settings.min_input_files.value as u64),
+            met: enough_input,
+            setting: "compaction.trigger.min_input_files".into(),
+            from: settings.min_input_files.from.clone(),
+        },
+        Evidence {
+            what: "largest file".into(),
+            measured: Measure::Bytes(largest),
+            needed: Measure::Bytes(large_threshold),
+            met: by_oversized,
+            setting: "compaction.trigger.max_file_size_ratio".into(),
+            from: settings.max_file_size_ratio.from.clone(),
+        },
+        Evidence {
+            what: "rows deleted".into(),
+            measured: Measure::Ratio(delete_ratio),
+            needed: Measure::Ratio(settings.delete_ratio.value),
+            met: by_deletes,
+            setting: "compaction.trigger.delete_ratio".into(),
+            from: settings.delete_ratio.from.clone(),
+        },
+    ];
+
+    Judged {
+        partition,
+        evidence,
+        eligible,
+        output_files,
+        due,
+        nearness,
+    }
 }
 
 fn plan_compaction(
     health: &TableHealth,
     policy: &EffectivePolicy,
+    context: PlanContext,
     now: DateTime<Utc>,
     notes: &mut Vec<String>,
-) -> Option<Operation> {
+) -> Finding {
     let settings = &policy.compaction;
     if !settings.enabled.value {
-        return None;
+        if context.rewrite_all {
+            notes.push(format!(
+                "a rewrite of every file was asked for, and compaction is off: \
+                 compaction.enabled is false ({})",
+                settings.enabled.from
+            ));
+        }
+        return Finding::disabled("compaction.enabled", &settings.enabled.from);
     }
     // Bergman reads and writes only Parquet, so a table asking for anything
     // else would have its format silently changed by a rewrite. The executor
@@ -141,89 +410,48 @@ fn plan_compaction(
     if let Some(format) = health.write_format.as_deref()
         && format != "parquet"
     {
-        notes.push(format!(
+        let reason = format!(
             "compaction is enabled but cannot run: the table's \
              write.format.default is {format:?}, and Bergman writes only Parquet — \
              a rewrite must not silently change a table's format"
-        ));
-        return None;
+        );
+        notes.push(reason.clone());
+        return Finding::refused(reason);
+    }
+    if let Some(hazard) = &health.schema_hazard {
+        let reason = format!("compaction is enabled but cannot run: {hazard}");
+        notes.push(reason.clone());
+        return Finding::refused(reason);
     }
 
-    let small_threshold = settings.small_file_threshold();
-    let large_threshold = settings.large_file_threshold();
-    let target = settings.target_file_size.value;
     let now_ms = now.timestamp_millis();
 
     // Partition-grained, because that is the granularity a rewrite commits at
     // and because a table can look healthy on average while one partition is
     // in a bad state.
-    let mut triggered = Vec::new();
-    let mut superseded = 0usize;
+    let mut triggered: Vec<(Judged<'_>, String)> = Vec::new();
+    let mut settling: Vec<Judged<'_>> = Vec::new();
+    let mut superseded: Vec<Judged<'_>> = Vec::new();
+    let mut nearest: Option<Judged<'_>> = None;
     for partition in &health.partitions {
+        let mut judged = judge(partition, settings, context.rewrite_all);
+        let Some(reason) = judged.due.take() else {
+            if nearest
+                .as_ref()
+                .is_none_or(|best| judged.nearness > best.nearness)
+            {
+                nearest = Some(judged);
+            }
+            continue;
+        };
+
         // A partition still receiving writes will lose the compare-and-swap to
         // the very next micro-batch, spending a full read and write of the data
         // to achieve nothing — repeatedly. Waiting for it to settle is strictly
         // cheaper than competing with the writer for it, and this is the single
         // most common way a naive compactor burns a cycle.
         if !partition.has_settled(settings.min_file_age.value, now_ms) {
-            continue;
-        }
-
-        let small_files = partition.small_file_count(small_threshold);
-        let small_ratio = partition.small_file_ratio(small_threshold);
-        let delete_ratio = partition.delete_ratio();
-
-        // Three independent reasons to rewrite, and they select different sets
-        // of files. Size triggers read only the files whose size is the
-        // problem; the delete trigger reads the whole partition, because a
-        // partition-scoped delete can apply to a file of any size and the
-        // manifests do not say which.
-        let size_eligible = partition.size_eligible(small_threshold, large_threshold);
-
-        let by_small_files = small_ratio >= settings.small_file_ratio.value
-            && size_eligible.count >= settings.min_input_files.value;
-        // No minimum count: one file that no reader can split is already a
-        // problem, and splitting it is unambiguously worth a commit.
-        let by_oversized = size_eligible.oversized > 0;
-        let by_deletes =
-            delete_ratio >= settings.delete_ratio.value && partition.delete_file_count() > 0;
-
-        if !by_small_files && !by_oversized && !by_deletes {
-            continue;
-        }
-
-        // What a rewrite of this partition would actually read — and it must be
-        // a **superset** of what the executor will choose, or `bergman plan`
-        // promises less than `bergman run` does and the cycle's byte budget is
-        // charged for less than it spends.
-        //
-        // The executor reads a file when its size is a problem *or* a delete
-        // applies to it, and it knows which files carry deletes because a
-        // `FileScanTask` names them. The planner reads manifests, which record
-        // delete files but not which data file each one covers — so it cannot
-        // narrow, and must not pretend to.
-        //
-        // The condition is therefore "this partition has any delete file at
-        // all", not "its delete ratio crossed the trigger". Those are different
-        // questions, and using the trigger here was the bug: a partition holding
-        // a few deletes below the ratio still has at-target files the executor
-        // will rewrite, and every one of them was missing from the estimate.
-        let eligible = if partition.delete_file_count() > 0 {
-            partition.all_eligible()
-        } else {
-            size_eligible
-        };
-
-        // Rewriting N files into N files spends I/O to achieve nothing. Without
-        // this check a table just below the target size would be rewritten
-        // every cycle, forever.
-        //
-        // Not applied to the other two triggers, and for opposite reasons:
-        // splitting an oversized file is *meant* to produce more files than it
-        // consumed, and retiring a delete file is worth a commit however the
-        // file count lands.
-        let output_files = partition.output_file_estimate(eligible, target);
-        if !by_deletes && !by_oversized && output_files >= eligible.count {
+            settling.push(judged);
             continue;
         }
 
@@ -242,125 +470,182 @@ fn plan_compaction(
         // every such table, every cycle — which is how a warning that matters
         // stops being read.
         if partition.key.spec_id != health.current_spec_id {
-            superseded += 1;
+            superseded.push(judged);
             continue;
         }
 
-        let reason = if by_deletes {
-            format!(
-                "{} of {} rows deleted ({:.0}% ≥ {:.0}%) across {} delete files",
-                partition.delete_record_count,
-                partition.record_count,
-                delete_ratio * 100.0,
-                settings.delete_ratio.value * 100.0,
-                partition.delete_file_count(),
-            )
-        } else if by_small_files {
-            format!(
-                "{small_files} of {} files below {} ({:.0}% ≥ {:.0}%)",
-                partition.data_file_count,
-                human_bytes(small_threshold),
-                small_ratio * 100.0,
-                settings.small_file_ratio.value * 100.0,
-            )
-        } else {
-            format!(
-                "{} of {} files above {}, which no reader can split",
-                size_eligible.oversized,
-                partition.data_file_count,
-                human_bytes(large_threshold),
-            )
-        };
-
-        triggered.push((partition, eligible, output_files, reason));
+        triggered.push((judged, reason));
     }
 
-    if superseded > 0 {
-        notes.push(format!(
-            "{superseded} partitions need compacting but are under a superseded partition \
+    let refusal = (!superseded.is_empty()).then(|| {
+        format!(
+            "{} partitions need compacting but are under a superseded partition \
              spec (current is {}), so they are never rewritten: output goes out under the \
              current spec, and a commit claiming it replaces files partitioned differently \
              would mis-file every row in it. Migrating them to the current spec is a \
              migration tool's job",
+            superseded.len(),
             health.current_spec_id,
-        ));
-    }
+        )
+    });
+    notes.extend(refusal.clone());
+
+    let because = |judged: Judged<'_>, verdict| Finding {
+        partition: Some(judged.partition.key.to_string()),
+        evidence: judged.evidence,
+        outcome: Err(verdict),
+    };
 
     if triggered.is_empty() {
-        return None;
+        // Waiting before refused: the wait ends by itself, and a table with
+        // both has work coming.
+        if !settling.is_empty() {
+            let age = |j: &Judged<'_>| {
+                let newest = j.partition.newest_file_ms.unwrap_or(i64::MIN);
+                Duration::from_millis(u64::try_from(now_ms.saturating_sub(newest)).unwrap_or(0))
+            };
+            settling.sort_by_key(|j| std::cmp::Reverse(age(j)));
+            let count = settling.len();
+            let oldest = settling.swap_remove(0);
+            let quiet_for = age(&oldest);
+            let mut finding = because(
+                oldest,
+                Verdict::Waiting {
+                    reason: format!(
+                        "due, and still being written in {count} of {} partitions; a \
+                         rewrite would lose its commit to the next append",
+                        health.partitions.len()
+                    ),
+                },
+            );
+            finding.evidence.push(Evidence {
+                what: "newest file's age".into(),
+                measured: Measure::age(quiet_for),
+                needed: Measure::age(settings.min_file_age.value),
+                met: false,
+                setting: "compaction.trigger.min_file_age".into(),
+                from: settings.min_file_age.from.clone(),
+            });
+            return finding;
+        }
+        if let Some(reason) = refusal {
+            return because(superseded.swap_remove(0), Verdict::Refused { reason });
+        }
+        return match nearest {
+            Some(judged) => {
+                let both = judged.evidence[0].met && judged.evidence[1].met;
+                let reason = if both {
+                    // The thresholds are met and `judge` still said no.
+                    format!(
+                        "{} small files would come out as {} again",
+                        judged.eligible.count, judged.output_files
+                    )
+                } else {
+                    format!(
+                        "no trigger fired in {} partitions; this one is nearest",
+                        health.partitions.len()
+                    )
+                };
+                because(judged, Verdict::NotTriggered { reason })
+            }
+            None => Finding::untriggered("the table holds no data files"),
+        };
     }
 
     // The *eligible* files, not the partitions' totals. This figure is what the
     // cycle's byte budget is charged, so charging a partition's untouched
     // two-thirds against it would defer real work to pay for work nobody does.
-    let input_files: usize = triggered.iter().map(|(_, e, _, _)| e.count).sum();
-    let input_bytes: u64 = triggered.iter().map(|(_, e, _, _)| e.bytes).sum();
-    let output_files: usize = triggered.iter().map(|(_, _, out, _)| *out).sum();
+    let input_files: usize = triggered.iter().map(|(j, _)| j.eligible.count).sum();
+    let input_bytes: u64 = triggered.iter().map(|(j, _)| j.eligible.bytes).sum();
+    let output_files: usize = triggered.iter().map(|(j, _)| j.output_files).sum();
 
+    let (first, why) = &triggered[0];
     let reason = if triggered.len() == 1 {
-        let (partition, _, _, why) = &triggered[0];
-        format!("partition {}: {why}", partition.key)
+        format!("partition {}: {why}", first.partition.key)
     } else {
-        let (partition, _, _, why) = &triggered[0];
         format!(
             "{} partitions; e.g. {}: {why}",
             triggered.len(),
-            partition.key
+            first.partition.key
         )
     };
 
-    Some(Operation {
-        kind: OperationKind::Compact,
-        reason,
-        // The exact partitions the triggers fired on. Carried on the operation
-        // so `run` rewrites precisely what `plan` displayed, rather than
-        // re-deciding against a table that has moved since.
-        targets: triggered.iter().map(|(p, _, _, _)| p.key.clone()).collect(),
-        estimate: Estimate {
-            input_files,
-            input_bytes,
-            output_files,
-            snapshots_removed: 0,
-        },
-    })
+    Finding {
+        partition: Some(first.partition.key.to_string()),
+        evidence: first.evidence.clone(),
+        outcome: Ok(Operation {
+            kind: OperationKind::Compact,
+            reason,
+            // The exact partitions the triggers fired on. Carried on the operation
+            // so `run` rewrites precisely what `plan` displayed, rather than
+            // re-deciding against a table that has moved since.
+            targets: triggered
+                .iter()
+                .map(|(j, _)| j.partition.key.clone())
+                .collect(),
+            rewrite_all: context.rewrite_all,
+            estimate: Estimate {
+                input_files,
+                input_bytes,
+                output_files,
+                snapshots_removed: 0,
+            },
+        }),
+    }
 }
 
-fn plan_manifest_rewrite(health: &TableHealth, policy: &EffectivePolicy) -> Option<Operation> {
+fn plan_manifest_rewrite(health: &TableHealth, policy: &EffectivePolicy) -> Finding {
     let settings = &policy.manifests;
     if !settings.rewrite.value {
-        return None;
+        return Finding::disabled("manifests.rewrite", &settings.rewrite.from);
     }
 
     let undersized = health.manifests.undersized_count;
-    if undersized < settings.min_count_to_merge.value {
-        return None;
-    }
-
     let target = settings.target_size.value;
-    let output_files = health.manifests.bytes.div_ceil(target).max(1) as usize;
+    let needed = settings.min_count_to_merge.value;
+    let due = undersized >= needed;
+    let evidence = vec![Evidence {
+        what: format!("manifests below {}", human_bytes(target)),
+        measured: Measure::Count(undersized as u64),
+        needed: Measure::Count(needed as u64),
+        met: due,
+        setting: "manifests.min_count_to_merge".into(),
+        from: settings.min_count_to_merge.from.clone(),
+    }];
 
-    Some(Operation {
-        kind: OperationKind::RewriteManifests,
-        targets: Vec::new(),
-        reason: format!(
-            "{undersized} of {} manifests below {} (≥ {} to merge)",
-            health.manifests.count,
-            human_bytes(target),
-            settings.min_count_to_merge.value,
-        ),
-        estimate: Estimate {
-            input_files: health.manifests.count,
-            input_bytes: health.manifests.bytes,
-            output_files,
-            snapshots_removed: 0,
-        },
-    })
+    let outcome = if due {
+        Ok(Operation {
+            kind: OperationKind::RewriteManifests,
+            targets: Vec::new(),
+            rewrite_all: false,
+            reason: format!(
+                "{undersized} of {} manifests below {} (≥ {needed} to merge)",
+                health.manifests.count,
+                human_bytes(target),
+            ),
+            estimate: Estimate {
+                input_files: health.manifests.count,
+                input_bytes: health.manifests.bytes,
+                output_files: health.manifests.bytes.div_ceil(target).max(1) as usize,
+                snapshots_removed: 0,
+            },
+        })
+    } else {
+        Err(Verdict::NotTriggered {
+            reason: format!("the table has {} manifests", health.manifests.count),
+        })
+    };
+    Finding {
+        partition: None,
+        evidence,
+        outcome,
+    }
 }
 
-fn plan_expiration(health: &TableHealth, policy: &EffectivePolicy) -> Option<Operation> {
+fn plan_expiration(health: &TableHealth, policy: &EffectivePolicy) -> Finding {
     let settings = &policy.snapshots;
     if !settings.enabled.value {
-        return None;
+        return Finding::disabled("snapshots.enabled", &settings.enabled.from);
     }
 
     // Bergman does not compute which snapshots expire — upstream's
@@ -370,38 +655,60 @@ fn plan_expiration(health: &TableHealth, policy: &EffectivePolicy) -> Option<Ope
     // implementation of the subtlest rule in the system, and the two would
     // drift. So the trigger is the coarse, honest one: are there more
     // snapshots than the floor, and is the oldest older than the cutoff?
-    let expirable = health
-        .snapshots
-        .count
-        .saturating_sub(settings.min_to_keep.value);
-    if expirable == 0 {
-        return None;
-    }
+    let count = health.snapshots.count;
+    let floor = settings.min_to_keep.value;
+    let expirable = count.saturating_sub(floor);
+    let oldest = health.snapshots.oldest_age.unwrap_or_default();
+    let old_enough = oldest > settings.max_age.value;
 
-    let oldest = health.snapshots.oldest_age?;
-    if oldest <= settings.max_age.value {
-        return None;
-    }
-
-    Some(Operation {
-        kind: OperationKind::ExpireSnapshots,
-        targets: Vec::new(),
-        reason: format!(
-            "oldest snapshot is {} old (> {}), {} snapshots retained (keeping at least {})",
-            human_duration(oldest),
-            human_duration(settings.max_age.value),
-            health.snapshots.count,
-            settings.min_to_keep.value,
-        ),
-        estimate: Estimate {
-            input_files: 0,
-            input_bytes: 0,
-            output_files: 0,
-            // An upper bound: upstream decides the exact set at commit time,
-            // and a shared ancestor reachable from a retained branch survives.
-            snapshots_removed: expirable,
+    let evidence = vec![
+        Evidence {
+            what: "snapshots".into(),
+            measured: Measure::Count(count as u64),
+            needed: Measure::Count(floor as u64 + 1),
+            met: expirable > 0,
+            setting: "snapshots.min_to_keep".into(),
+            from: settings.min_to_keep.from.clone(),
         },
-    })
+        Evidence {
+            what: "oldest snapshot's age".into(),
+            measured: Measure::age(oldest),
+            needed: Measure::age(settings.max_age.value),
+            met: old_enough,
+            setting: "snapshots.max_age".into(),
+            from: settings.max_age.from.clone(),
+        },
+    ];
+
+    let outcome = if expirable > 0 && old_enough {
+        Ok(Operation {
+            kind: OperationKind::ExpireSnapshots,
+            targets: Vec::new(),
+            rewrite_all: false,
+            reason: format!(
+                "oldest snapshot is {} old (> {}), {count} snapshots retained (keeping at least {floor})",
+                human_duration(oldest),
+                human_duration(settings.max_age.value),
+            ),
+            estimate: Estimate {
+                input_files: 0,
+                input_bytes: 0,
+                output_files: 0,
+                // An upper bound: upstream decides the exact set at commit time,
+                // and a shared ancestor reachable from a retained branch survives.
+                snapshots_removed: expirable,
+            },
+        })
+    } else {
+        Err(Verdict::NotTriggered {
+            reason: "every snapshot is within retention".into(),
+        })
+    };
+    Finding {
+        partition: None,
+        evidence,
+        outcome,
+    }
 }
 
 fn plan_orphan_removal(
@@ -409,10 +716,10 @@ fn plan_orphan_removal(
     policy: &EffectivePolicy,
     context: PlanContext,
     now: DateTime<Utc>,
-) -> Option<Operation> {
+) -> Finding {
     let settings = &policy.orphans;
     if !settings.enabled.value {
-        return None;
+        return Finding::disabled("orphans.enabled", &settings.enabled.from);
     }
 
     // The one operation that is scheduled rather than triggered. Every other
@@ -422,11 +729,20 @@ fn plan_orphan_removal(
     // five-minute cadence mean a full object-store listing of every table every
     // five minutes — real money on S3, and it finds nothing almost every time.
     if let Some(last) = context.last_orphan_scan {
-        let elapsed = now.signed_duration_since(last);
-        let interval = chrono::Duration::from_std(settings.min_interval.value)
-            .unwrap_or_else(|_| chrono::Duration::days(1));
-        if elapsed < interval {
-            return None;
+        let elapsed = now.signed_duration_since(last).to_std().unwrap_or_default();
+        if elapsed < settings.min_interval.value {
+            let mut finding = Finding::no(Verdict::Waiting {
+                reason: "this process scanned the table recently".into(),
+            });
+            finding.evidence.push(Evidence {
+                what: "since the last scan".into(),
+                measured: Measure::age(elapsed),
+                needed: Measure::age(settings.min_interval.value),
+                met: false,
+                setting: "orphans.min_interval".into(),
+                from: settings.min_interval.from.clone(),
+            });
+            return finding;
         }
     }
 
@@ -438,16 +754,21 @@ fn plan_orphan_removal(
         OrphanMode::Delete => "delete",
     };
 
-    Some(Operation {
-        kind: OperationKind::RemoveOrphans,
-        targets: Vec::new(),
-        reason: format!(
-            "scan {} and {action} files older than {} that no retained snapshot references",
-            health.location,
-            human_duration(settings.older_than.value),
-        ),
-        estimate: Estimate::default(),
-    })
+    Finding {
+        partition: None,
+        evidence: Vec::new(),
+        outcome: Ok(Operation {
+            kind: OperationKind::RemoveOrphans,
+            targets: Vec::new(),
+            rewrite_all: false,
+            reason: format!(
+                "scan {} and {action} files older than {} that no retained snapshot references",
+                health.location,
+                human_duration(settings.older_than.value),
+            ),
+            estimate: Estimate::default(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -459,6 +780,52 @@ mod tests {
         FileHealth, ManifestHealth, PartitionHealth, PartitionKey, SnapshotHealth,
     };
     use crate::policy::{Config, Decision, Policy, TableFacts, TableRef};
+
+    /// Every plan these tests make also checks that `why` says the same.
+    fn plan_table(
+        health: &TableHealth,
+        policy: &EffectivePolicy,
+        context: PlanContext,
+        now: DateTime<Utc>,
+    ) -> Option<TablePlan> {
+        let plan = super::plan_table(health, policy, context, now);
+        let why = why(health, policy, context, now);
+        let kinds: Vec<_> = why.operations.iter().map(|op| op.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                OperationKind::Compact,
+                OperationKind::RewriteManifests,
+                OperationKind::ExpireSnapshots,
+                OperationKind::RemoveOrphans,
+            ],
+            "each operation has exactly one verdict"
+        );
+        let planned: Vec<_> = plan
+            .iter()
+            .flat_map(|p| &p.operations)
+            .map(|op| (op.kind, op.reason.clone()))
+            .collect();
+        let said: Vec<_> = why
+            .operations
+            .into_iter()
+            .filter_map(|op| match op.verdict {
+                Verdict::Planned { reason } => Some((op.kind, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, planned);
+        plan
+    }
+
+    fn why(
+        health: &TableHealth,
+        policy: &EffectivePolicy,
+        context: PlanContext,
+        now: DateTime<Utc>,
+    ) -> TableWhy {
+        evaluate(health, policy, context, now).into_why(&health.table, policy)
+    }
 
     fn effective(toml: &str) -> EffectivePolicy {
         let config = Config::from_toml(toml).unwrap();
@@ -491,6 +858,7 @@ mod tests {
             files,
             partitions,
             unreadable: None,
+            schema_hazard: None,
         }
     }
 
@@ -1125,11 +1493,13 @@ mod tests {
 
         let recent = PlanContext {
             last_orphan_scan: Some(now - chrono::Duration::hours(1)),
+            ..Default::default()
         };
         assert!(plan_table(&health, &policy, recent, now).is_none());
 
         let stale = PlanContext {
             last_orphan_scan: Some(now - chrono::Duration::hours(48)),
+            ..Default::default()
         };
         let plan = plan_table(&health, &policy, stale, now).unwrap();
         assert_eq!(plan.operations[0].kind, OperationKind::RemoveOrphans);
@@ -1155,5 +1525,135 @@ mod tests {
 
         let plan = plan_table(&health, &policy, PlanContext::default(), Utc::now()).unwrap();
         assert_eq!(plan.operations[0].kind, OperationKind::RemoveOrphans);
+    }
+
+    #[test]
+    fn why_names_the_wait_that_a_settled_table_does_not_have() {
+        let now = Utc::now();
+        let written_ago = |seconds: i64| {
+            let mut p = partition("d=1", &[10; 10], 100, 0, 0);
+            p.newest_file_ms = Some(now.timestamp_millis() - seconds * 1000);
+            health_with(vec![p], snapshots(1, Duration::from_secs(60)))
+        };
+        let policy = effective(COMPACT_ON);
+        let context = PlanContext::default();
+
+        let evaluation = evaluate(&written_ago(7200), &policy, context, now);
+        assert!(!evaluation.is_settling());
+        let compact = &evaluation
+            .into_why(&written_ago(7200).table, &policy)
+            .operations[0];
+        assert_eq!(compact.verdict.as_str(), "planned");
+
+        let evaluation = evaluate(&written_ago(60), &policy, context, now);
+        assert!(evaluation.is_settling());
+        let compact = &evaluation
+            .into_why(&written_ago(60).table, &policy)
+            .operations[0];
+        assert_eq!(compact.verdict.as_str(), "waiting");
+        assert_eq!(compact.partition.as_deref(), Some("d=1"));
+        let wait = compact.evidence.last().unwrap();
+        assert_eq!(wait.measured, Measure::Seconds(60));
+        assert_eq!(wait.needed, Measure::Seconds(3600));
+        assert_eq!(wait.from, Provenance::BergmanDefault);
+        assert!(!wait.met);
+        assert!(wait.setting.ends_with("min_file_age"), "{}", wait.setting);
+    }
+
+    #[test]
+    fn why_picks_the_partition_nearest_to_a_trigger() {
+        let health = health_with(
+            vec![
+                partition("d=1", &[1000; 10], 100, 0, 0),
+                partition("d=2", &[10, 10, 1000, 1000, 1000, 1000], 100, 0, 0),
+                partition("d=3", &[1000; 10], 100, 0, 0),
+            ],
+            snapshots(1, Duration::from_secs(60)),
+        );
+        let why = why(
+            &health,
+            &effective(COMPACT_ON),
+            PlanContext::default(),
+            Utc::now(),
+        );
+        let compact = &why.operations[0];
+        assert_eq!(compact.verdict.as_str(), "not triggered");
+        assert_eq!(compact.partition.as_deref(), Some("d=2"));
+        // Enough of its files are small; there are too few of them to merge.
+        assert_eq!(
+            compact.evidence.iter().map(|e| e.met).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        // The rule set the target size and nothing else.
+        assert_eq!(compact.evidence[0].from, Provenance::BergmanDefault);
+    }
+
+    #[test]
+    fn why_says_what_is_disabled_and_who_disabled_it() {
+        let health = health_with(vec![], snapshots(1, Duration::ZERO));
+        let policy = effective(
+            r#"
+            [[rules]]
+            match = "prod.db.t"
+            [rules.snapshots]
+            enabled = false
+            "#,
+        );
+        let why = why(&health, &policy, PlanContext::default(), Utc::now());
+        let Verdict::Disabled { setting, from } = &why.operations[2].verdict else {
+            panic!("{:?}", why.operations[2])
+        };
+        assert_eq!(setting, "snapshots.enabled");
+        assert_ne!(*from, Provenance::BergmanDefault);
+    }
+
+    #[test]
+    fn a_schema_history_that_cannot_be_read_back_is_refused_where_the_same_files_are_not() {
+        let small = || {
+            health_with(
+                vec![partition("d=1", &[10; 10], 100, 0, 0)],
+                snapshots(1, Duration::from_secs(60)),
+            )
+        };
+        let plan = |health: &TableHealth| {
+            plan_table(
+                health,
+                &effective(COMPACT_ON),
+                PlanContext::default(),
+                Utc::now(),
+            )
+            .unwrap()
+        };
+        assert_eq!(plan(&small()).operations.len(), 1);
+
+        let mut hazardous = small();
+        hazardous.schema_hazard = Some("a nested column changed shape".into());
+        let plan = plan(&hazardous);
+        assert!(plan.operations.is_empty());
+        assert!(plan.notes[0].contains("changed shape"), "{:?}", plan.notes);
+    }
+
+    #[test]
+    fn rewriting_all_plans_the_healthy_partition_and_still_waits_for_a_busy_one() {
+        let now = Utc::now();
+        let mut busy = partition("d=2", &[1000; 4], 100, 0, 0);
+        busy.newest_file_ms = Some(now.timestamp_millis());
+        let health = health_with(
+            vec![partition("d=1", &[1000; 4], 100, 0, 0), busy],
+            snapshots(1, Duration::from_secs(60)),
+        );
+        let policy = effective(COMPACT_ON);
+        assert!(plan_table(&health, &policy, PlanContext::default(), now).is_none());
+
+        let all = PlanContext {
+            rewrite_all: true,
+            ..Default::default()
+        };
+        let plan = plan_table(&health, &policy, all, now).unwrap();
+        let compact = &plan.operations[0];
+        assert!(compact.rewrite_all);
+        assert_eq!(compact.targets.len(), 1);
+        assert_eq!(compact.targets[0].value, "d=1");
+        assert_eq!(compact.estimate.input_bytes, 4000);
     }
 }

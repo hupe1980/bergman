@@ -12,9 +12,11 @@
 //! numbers against a resolved policy.
 
 mod analyze;
+mod evolution;
 mod partition;
 
 pub use analyze::analyze;
+pub use evolution::schema_hazard;
 pub use partition::{Eligible, PartitionHealth, PartitionKey, UNPARTITIONED, partition_path};
 
 use std::time::Duration;
@@ -77,6 +79,10 @@ pub struct TableHealth {
     /// and one of them is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
+    /// Why this table's data files cannot be rewritten under its current
+    /// schema, if they cannot. See [`schema_hazard`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_hazard: Option<String>,
 }
 
 /// Why Bergman cannot read this table's manifests, if it cannot.

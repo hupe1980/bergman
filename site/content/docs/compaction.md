@@ -1,6 +1,6 @@
 +++
 title = "Compaction"
-description = "What triggers a rewrite, how file groups are bounded, how delete files are retired, and what Bergman refuses to rewrite."
+description = "How Bergman compacts Iceberg tables without Spark: what triggers a rewrite, which files it reads, how deletes and schema changes are handled, and what is refused."
 weight = 8
 +++
 Compaction rewrites a partition's small files into larger ones, with its delete
@@ -59,7 +59,7 @@ rolling writer splits it at the target size. One such file is enough, and the
 "as many files out as in" check does not apply.
 
 ```text
-why: partition day=2026-08-20: 1 of 40 files above 900 MiB, which no reader can split
+why: partition day=2026-08-20: 1 of 40 files above 922 MiB, which no reader can split
 ```
 
 ### Delete files
@@ -85,6 +85,33 @@ min_file_age = "2h"   # a busy streamer needs longer than the default
 
 A partition whose files carry no timestamp counts as settled.
 
+A table appended to more often than `min_file_age` in every partition — an
+unpartitioned streaming table, say — never settles and is never compacted.
+`bergman plan` names such a table. Lower the setting, or partition by time.
+
+## Why was nothing rewritten? {#why}
+
+`bergman why` holds one table against its policy and shows each measurement
+beside what it had to reach, and which layer asked for that:
+
+```console
+$ bergman why prod.db.events
+prod.db.events  (rule "prod.db.*")
+
+compact: not triggered
+  no trigger fired in 2 partitions; this one is nearest
+  partition day=2026-12-23
+      MEASURED                             NEEDS    SETTING                                 FROM
+   ✓  files below 384 MiB         28%      25%      compaction.trigger.small_file_ratio     rule "prod.db.*"
+   ·  files a rewrite would read  4        5        compaction.trigger.min_input_files      Bergman default
+   ·  largest file                500 MiB  922 MiB  compaction.trigger.max_file_size_ratio  Bergman default
+   ·  rows deleted                1%       10%      compaction.trigger.delete_ratio         Bergman default
+```
+
+Every operation gets one verdict: `planned`, `not triggered`, `waiting`,
+`refused` or `disabled`. It comes from the evaluation `plan` makes, so the two
+cannot disagree. `--format json` carries the same facts as fields.
+
 ## What a rewrite reads {#eligible}
 
 A partition *triggers* a rewrite; only its **eligible** files are read:
@@ -94,6 +121,20 @@ A partition *triggers* a rewrite; only its **eligible** files are read:
 | It is too small | `size < min_file_size_ratio × target` |
 | It is too large to split | `size > max_file_size_ratio × target` |
 | A delete file applies to it | whatever its size — the rewrite is what retires the delete |
+
+### Rewriting everything {#rewrite-all}
+
+```bash
+bergman run --table prod.analytics.events --only compact --rewrite-all
+```
+
+`--rewrite-all` reads every file of every settled partition. Use it for what no
+trigger can see: a new sort order or codec to apply to files already at target
+size, or files whose metadata is wrong. It needs `--table`, compaction has to be
+enabled for the table, and the byte budget applies. Running it twice rewrites
+twice.
+
+### The files in between
 
 Files between the two thresholds are left alone — Spark's
 `SizeBasedFileRewriter.filterFiles` rule. `bergman plan` reports eligible
@@ -263,11 +304,36 @@ Every refusal names its reason:
 - **An encrypted table** (`encryption.key-id`). Its manifests and manifest lists
   are encrypted and Bergman does not decrypt them. Snapshot expiration still
   runs, because it needs no manifest.
+- **A schema history that cannot be read back safely** — see
+  [Schema changes](#schema-changes).
 - **A v3 data file without its rows' lineage** — see [below](#format-v3).
 - **A rewrite whose row count is wrong**, as above.
 
-Group-level refusals leave the rest of the table compacted. The two that apply
-to a whole table — encrypted and non-Parquet — appear as a **note** on the plan.
+Group-level refusals leave the rest of the table compacted, and a table where no
+group could be rewritten reports `refused`, `conflicted` or `failed` rather than
+a no-op. The refusals that apply to a whole table — encrypted, non-Parquet,
+schema history — appear as a **note** on the plan.
+
+## Schema changes {#schema-changes}
+
+A rewrite reads every file under the table's current schema, resolving columns
+by field id. Columns added, dropped, renamed, reordered, or widened (`int` to
+`long`, `float` to `double`, a larger decimal precision) since a file was written
+come out right. Before writing, the field ids of the stream are compared with
+those of the schema, and a mismatch refuses the group.
+
+`iceberg` 0.11.0 resolves some changes another way and returns wrong values
+rather than an error, so Bergman refuses a table whose metadata holds a schema
+that differs from the current one by:
+
+- a nested field renamed, moved, or replaced;
+- a top-level rename together with a reorder;
+- any other type change, such as `date` to `timestamp`;
+- every column being replaced.
+
+The refusal ends when the old schema leaves the table's metadata. A nested field
+*added* since a file was written fails that file's group and leaves the file as
+it was; files written afterwards are compacted.
 
 ## Format v3 {#format-v3}
 
@@ -349,8 +415,10 @@ Rows are sorted **globally within each file group**, so each output file has a
 tight min/max range on the sort columns. The sort spills at `max_sort_memory`.
 Sort columns are validated against the schema before anything is read.
 
-Bergman does not Z-order. Rewritten files carry no `sort_order_id`: upstream's
-`DataFile` keeps the field crate-private with no setter.
+A file sorted by the table's whole declared order records its `sort_order_id`,
+so a reader can skip its own sort. A file sorted any other way does not.
+
+Bergman does not Z-order.
 
 ## Output files
 
@@ -366,6 +434,8 @@ Rewritten files honour the table's own settings:
 | `write.parquet.dict-size-bytes` | Dictionary page size |
 | `write.parquet.bloom-filter-enabled.column.<col>` | Per-column bloom filters |
 | `write.parquet.bloom-filter-fpp.column.<col>` | Their false-positive probability |
+| `write.metadata.metrics.default` | How much each column's statistics say: `none`, `counts`, `truncate(n)` (default `truncate(16)`) or `full` |
+| `write.metadata.metrics.column.<col>` | The same, for one column |
 | `write.target-file-size-bytes` | The size output files roll at |
 | `write.data.path` | Where data files go |
 | `write.object-storage.enabled` | The hashed object-storage layout, under `write.data.path` when set — upstream's `ObjectStorageLocationGenerator` |
@@ -373,3 +443,8 @@ Rewritten files honour the table's own settings:
 | *its `sort-order`* | The clustering a rewrite reproduces — see [Sort-based clustering](#sort-based-clustering) |
 
 A malformed value falls back to the default rather than failing the rewrite.
+
+Readers skip a file whose bounds exclude their filter, so a bound that is too
+narrow hides rows. Bergman takes bounds from the full values and then shortens
+them: a lower bound is cut, an upper bound is cut and rounded up, and left out
+where nothing of that length is greater.

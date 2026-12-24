@@ -1,0 +1,525 @@
+//! What a rewrite must not change: which column a value is in, and which files a
+//! filtered read opens.
+//!
+//! Neither failure is visible in a row count or a type check, so every test here
+//! reads the table back the way another engine would — each value by its field
+//! id, each filter through the manifest's bounds — and compares it with the same
+//! read before the rewrite.
+
+mod common;
+
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray, StructArray};
+use arrow::datatypes::DataType;
+use bergman::commit::{BranchRetention, FileRef, RewriteFiles, SnapshotProducer};
+use bergman::health::PartitionKey;
+use bergman::obs::OperationContext;
+use bergman::ops::compact;
+use bergman::plan::{OperationKind, OperationResult};
+use bergman::policy::{Config, Decision, EffectiveCompaction, Policy, TableFacts, TableRef};
+use common::{TestTable, op_env, read_by_field_id, read_lineage};
+use futures::StreamExt;
+use iceberg::expr::Reference;
+use iceberg::spec::{
+    DataFile, Datum, FormatVersion, Manifest, ManifestList, NestedField, NestedFieldRef,
+    PrimitiveType::{self, Date, Int, Long, String as Str, Timestamp},
+    Schema, StructType, Type,
+};
+
+fn policy(table: &iceberg::table::Table, extra: &str) -> EffectiveCompaction {
+    let config = Config::from_toml(&format!(
+        "[[rules]]\nmatch = \"prod.db.events\"\n[rules.compaction]\nenabled = true\n\
+         target_file_size = 1073741824\n{extra}"
+    ))
+    .unwrap();
+    match Policy::compile(&config)
+        .unwrap()
+        .decide(&table_ref(), &TableFacts::from_metadata(table.metadata()))
+    {
+        Decision::Maintain(effective) => effective.compaction,
+        other => panic!("expected Maintain, got {other:?}"),
+    }
+}
+
+fn table_ref() -> TableRef {
+    TableRef::new("prod", ["db"], "events")
+}
+
+async fn rewrite(
+    fixture: &TestTable,
+    extra: &str,
+    all: bool,
+) -> bergman::error::Result<OperationResult> {
+    let (table, name, loader) = (fixture.table(), table_ref(), fixture.loader());
+    let ctx = OperationContext {
+        run_id: "test",
+        table: &name,
+        kind: OperationKind::Compact,
+        matched_rule: "prod.db.events",
+        reason: "test",
+    };
+    let env = op_env(
+        &table,
+        &fixture.ident,
+        &loader,
+        fixture.committer.as_ref(),
+        ctx,
+    );
+    let (policy, partitions) = (policy(&table, extra), [PartitionKey::unpartitioned(0)]);
+    if all {
+        compact::run_all(&env, &policy, &partitions).await
+    } else {
+        compact::run(&env, &policy, &partitions).await
+    }
+}
+
+fn col(id: i32, name: &str, t: PrimitiveType) -> NestedFieldRef {
+    NestedField::optional(id, name, Type::Primitive(t)).into()
+}
+
+fn schema(fields: Vec<NestedFieldRef>) -> Schema {
+    Schema::builder()
+        .with_schema_id(1)
+        .with_fields(fields)
+        .build()
+        .unwrap()
+}
+
+fn strings<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> ArrayRef {
+    Arc::new(StringArray::from_iter_values(values))
+}
+
+/// Three one-row files of `(id int, b, c)`, where `b` and `c` share a type and
+/// therefore can be mistaken for each other.
+async fn three_files(format: FormatVersion, t: PrimitiveType) -> TestTable {
+    let fixture = TestTable::with_schema(
+        schema(vec![
+            col(1, "id", Int),
+            col(2, "b", t.clone()),
+            col(3, "c", t.clone()),
+        ]),
+        format,
+        &[],
+    )
+    .unwrap();
+    for i in 0..3 {
+        let values = |prefix: &str, base: i64| -> ArrayRef {
+            match t {
+                Str => strings([format!("{prefix}{i}")]),
+                _ => Arc::new(Int64Array::from(vec![base + i64::from(i)])),
+            }
+        };
+        fixture
+            .write_columns(vec![
+                Arc::new(Int32Array::from(vec![i])),
+                values("B", 100),
+                values("C", 200),
+            ])
+            .await
+            .unwrap();
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn every_value_stays_in_its_column_across_a_schema_change() {
+    let changes = || {
+        [
+            ("drop", vec![col(1, "id", Int), col(3, "c", Str)]),
+            (
+                "reorder",
+                vec![col(1, "id", Int), col(3, "c", Str), col(2, "b", Str)],
+            ),
+            (
+                "rename",
+                vec![col(1, "id", Int), col(2, "bb", Str), col(3, "c", Str)],
+            ),
+            (
+                "names exchanged",
+                vec![col(1, "id", Int), col(2, "c", Str), col(3, "b", Str)],
+            ),
+            (
+                "add",
+                vec![
+                    col(1, "id", Int),
+                    col(2, "b", Str),
+                    col(3, "c", Str),
+                    col(4, "d", Str),
+                ],
+            ),
+            (
+                "drop, then add one of the same name",
+                vec![col(1, "id", Int), col(4, "b", Str), col(3, "c", Str)],
+            ),
+            (
+                "promote",
+                vec![col(1, "id", Long), col(2, "b", Str), col(3, "c", Str)],
+            ),
+        ]
+    };
+    // Sorted and unsorted take different plans through DataFusion.
+    for sort in ["", "sort = [\"id\"]"] {
+        for (what, fields) in changes() {
+            let fixture = three_files(FormatVersion::V2, Str).await;
+            fixture.evolve(schema(fields)).await.unwrap();
+            let before = read_by_field_id(&fixture.table()).await.unwrap();
+
+            let result = rewrite(&fixture, sort, false).await.unwrap();
+            assert!(
+                matches!(result, OperationResult::Succeeded { .. }),
+                "{what}: {result:?}"
+            );
+            assert_eq!(
+                common::live_data_files(&fixture.table())
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "{what}"
+            );
+            assert_eq!(
+                read_by_field_id(&fixture.table()).await.unwrap(),
+                before,
+                "{what}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_v3_row_keeps_its_id_when_a_long_column_beside_it_is_dropped() {
+    // The lineage columns are longs too, and follow the table's own.
+    let fixture = three_files(FormatVersion::V3, Long).await;
+    fixture
+        .evolve(schema(vec![col(1, "id", Int), col(3, "c", Long)]))
+        .await
+        .unwrap();
+    let mut before = read_lineage(&fixture.table()).await.unwrap();
+    let rows = read_by_field_id(&fixture.table()).await.unwrap();
+
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+
+    let mut after = read_lineage(&fixture.table()).await.unwrap();
+    before.sort();
+    after.sort();
+    assert_eq!(after, before);
+    assert_eq!(read_by_field_id(&fixture.table()).await.unwrap(), rows);
+}
+
+#[tokio::test]
+async fn an_equality_delete_still_applies_after_the_columns_were_reordered() {
+    let fixture = TestTable::new().unwrap();
+    for i in 0..3 {
+        let file = fixture.write_data_file(&[(i, "x")]).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+    }
+    let deletes = fixture.write_equality_delete(&[1]).await.unwrap();
+    fixture.append_deletes(vec![deletes]).await.unwrap();
+
+    let current = fixture.table().metadata().current_schema().clone();
+    let mut fields = current.as_struct().fields().to_vec();
+    fields.reverse();
+    fixture.evolve(schema(fields)).await.unwrap();
+
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        read_by_field_id(&fixture.table()).await.unwrap(),
+        ["name=x id=0", "name=x id=2"]
+    );
+}
+
+/// Two files with a struct column `s {x, y}`, evolved to `children`.
+async fn nested(children: Vec<NestedFieldRef>) -> TestTable {
+    let with = |children| {
+        schema(vec![
+            col(1, "id", Int),
+            NestedField::optional(2, "s", Type::Struct(StructType::new(children))).into(),
+        ])
+    };
+    let old = with(vec![col(3, "x", Str), col(4, "y", Str)]);
+    let fixture = TestTable::with_schema(old, FormatVersion::V2, &[]).unwrap();
+    for i in 0..2 {
+        let arrow =
+            iceberg::arrow::schema_to_arrow_schema(fixture.table().metadata().current_schema())
+                .unwrap();
+        let DataType::Struct(fields) = arrow.field(1).data_type() else {
+            panic!("a struct")
+        };
+        let s = StructArray::new(
+            fields.clone(),
+            vec![strings([format!("X{i}")]), strings([format!("Y{i}")])],
+            None,
+        );
+        fixture
+            .write_columns(vec![Arc::new(Int32Array::from(vec![i])), Arc::new(s)])
+            .await
+            .unwrap();
+    }
+    fixture.evolve(with(children)).await.unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn a_dropped_nested_field_is_rewritten_and_a_renamed_one_is_refused() {
+    let dropped = nested(vec![col(4, "y", Str)]).await;
+    let result = rewrite(&dropped, "", false).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        read_by_field_id(&dropped.table()).await.unwrap(),
+        ["id=0 s={y: Y0}", "id=1 s={y: Y1}"]
+    );
+
+    let renamed = nested(vec![col(4, "x", Str), col(3, "y", Str)]).await;
+    let files = common::live_data_files(&renamed.table()).await.unwrap();
+    let error = rewrite(&renamed, "", false).await.unwrap_err().to_string();
+    assert!(error.contains("changed shape"), "{error}");
+    assert_eq!(
+        common::live_data_files(&renamed.table()).await.unwrap(),
+        files
+    );
+}
+
+#[tokio::test]
+async fn the_producer_refuses_to_replace_files_across_a_misread_schema_change() {
+    // A library caller can reach the producer without the planner or the
+    // operation. What it adds is irrelevant; that it replaces files is not.
+    let replace_one = async |fixture: &TestTable| {
+        let table = fixture.table();
+        let old = entries(fixture).await.remove(0);
+        let rewrite = RewriteFiles {
+            removed: vec![FileRef::path(old.file_path())],
+            added: vec![old],
+        };
+        let retention = BranchRetention::load(&table).await.unwrap();
+        SnapshotProducer::new(&table, retention)
+            .rewrite_files(&rewrite)
+            .await
+            .map(|_| ())
+    };
+
+    let dropped = nested(vec![col(4, "y", Str)]).await;
+    replace_one(&dropped).await.expect("accepted");
+
+    let renamed = nested(vec![col(4, "x", Str), col(3, "y", Str)]).await;
+    let error = replace_one(&renamed).await.unwrap_err().to_string();
+    assert!(error.contains("changed shape"), "{error}");
+}
+
+#[tokio::test]
+async fn an_added_nested_field_costs_the_old_files_their_rewrite_and_no_data() {
+    let fixture = nested(vec![col(3, "x", Str), col(4, "y", Str), col(5, "z", Str)]).await;
+    let files = common::live_data_files(&fixture.table()).await.unwrap();
+
+    // Not a no-op: a table whose every group fails is not one with nothing to do.
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Failed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        common::live_data_files(&fixture.table()).await.unwrap(),
+        files
+    );
+}
+
+#[tokio::test]
+async fn a_promotion_the_reader_does_not_know_is_refused_rather_than_read_as_null() {
+    let dates = |t| schema(vec![col(1, "id", Int), col(2, "at", t)]);
+    let fixture = TestTable::with_schema(dates(Date), FormatVersion::V2, &[]).unwrap();
+    for i in 0..2 {
+        fixture
+            .write_columns(vec![
+                Arc::new(Int32Array::from(vec![i])),
+                Arc::new(arrow::array::Date32Array::from(vec![i])),
+            ])
+            .await
+            .unwrap();
+    }
+    fixture.evolve(dates(Timestamp)).await.unwrap();
+    let error = rewrite(&fixture, "", false).await.unwrap_err().to_string();
+    assert!(error.contains("changed from date"), "{error}");
+}
+
+async fn entries(fixture: &TestTable) -> Vec<DataFile> {
+    let table = fixture.table();
+    let snapshot = table.metadata().current_snapshot().unwrap().clone();
+    let bytes = fixture
+        .file_io
+        .new_input(snapshot.manifest_list())
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    let list = ManifestList::parse_with_version(&bytes, table.metadata().format_version()).unwrap();
+    let mut files = Vec::new();
+    for manifest in list.entries() {
+        let input = fixture.file_io.new_input(&manifest.manifest_path).unwrap();
+        let manifest = Manifest::parse_avro(&input.read().await.unwrap()).unwrap();
+        files.extend(
+            manifest
+                .entries()
+                .iter()
+                .filter(|e| e.is_alive())
+                .map(|e| e.data_file().clone()),
+        );
+    }
+    files
+}
+
+async fn rows_where_url_is(fixture: &TestTable, url: &str) -> usize {
+    let table = fixture.table();
+    let mut stream = table
+        .scan()
+        .with_filter(Reference::new("url").equal_to(Datum::string(url)))
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap();
+    let mut rows = 0;
+    while let Some(batch) = stream.next().await {
+        rows += batch.unwrap().num_rows();
+    }
+    rows
+}
+
+/// Two files of `(id, url)`, sorted by id into row groups that each hold one
+/// prefix. parquet cuts a statistic longer than 64 bytes, and upstream then
+/// leaves that row group out of the file's bound.
+async fn urls(prefixes: [&str; 2]) -> TestTable {
+    const ROWS: i32 = 6_000;
+    let fixture = TestTable::with_schema(
+        schema(vec![col(1, "id", Int), col(2, "url", Str)]),
+        FormatVersion::V2,
+        &[("write.parquet.row-group-size-bytes", "50000")],
+    )
+    .unwrap();
+    for (n, prefix) in (0..).zip(prefixes) {
+        let ids = n * ROWS..(n + 1) * ROWS;
+        fixture
+            .write_columns(vec![
+                Arc::new(Int32Array::from_iter_values(ids.clone())),
+                strings(ids.map(|id| format!("{prefix}/{id}"))),
+            ])
+            .await
+            .unwrap();
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn a_long_value_is_still_found_by_a_filter_after_a_rewrite() {
+    let long = "p".repeat(90);
+    let (highest, lowest) = (format!("z{long}"), format!("A{long}"));
+    for (what, prefixes, probe) in [
+        ("upper bound", [highest.as_str(), "a"], &highest),
+        ("lower bound", [lowest.as_str(), "m"], &lowest),
+    ] {
+        let fixture = urls(prefixes).await;
+        let probe = format!("{probe}/5");
+        assert_eq!(rows_where_url_is(&fixture, &probe).await, 1, "{what}");
+
+        rewrite(&fixture, "sort = [\"id\"]", false).await.unwrap();
+
+        let files = entries(&fixture).await;
+        assert_eq!(files.len(), 1);
+        assert!(
+            files[0].split_offsets().unwrap().len() > 1,
+            "several row groups, or the fixture shows nothing"
+        );
+        assert_eq!(rows_where_url_is(&fixture, &probe).await, 1, "{what}");
+
+        // Sound, and still short: a bound is copied into every reader's plan.
+        for bound in [files[0].lower_bounds(), files[0].upper_bounds()] {
+            assert!(bound[&2].to_string().len() <= 20, "{:?}", bound[&2]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rewriting_everything_reaches_a_file_no_trigger_would_select() {
+    // One file without deletes: merging it with nothing would gain nothing.
+    let table = || async {
+        let fixture = TestTable::new().unwrap();
+        let rows: Vec<(i32, &str)> = (0..4_000).map(|i| (4_000 - i, "x")).collect();
+        let file = fixture.write_data_file(&rows).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+        fixture
+    };
+
+    let selected = table().await;
+    let result = rewrite(&selected, "sort = [\"id\"]", false).await.unwrap();
+    assert!(matches!(result, OperationResult::NoOp { .. }), "{result:?}");
+
+    let all = table().await;
+    let result = rewrite(&all, "sort = [\"id\"]", true).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    let rows = common::read_all(&all.table()).await.unwrap();
+    assert!(rows.is_sorted(), "the new sort order reached the file");
+}
+
+#[tokio::test]
+async fn a_file_in_the_tables_own_order_says_so_and_any_other_does_not() {
+    use iceberg::spec::SortDirection::Ascending;
+    for (sort, claims) in [("", true), ("sort = [\"name\"]", false)] {
+        let fixture = TestTable::sorted_by(vec![(1, Ascending)]).unwrap();
+        for i in 0..3 {
+            let file = fixture.write_data_file(&[(i, "x")]).await.unwrap();
+            fixture.append(vec![file]).await.unwrap();
+        }
+        rewrite(&fixture, sort, false).await.unwrap();
+        let order = fixture.table().metadata().default_sort_order_id();
+        let files = entries(&fixture).await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0]
+                .sort_order_id()
+                .is_some_and(|id| i64::from(id) == order),
+            claims,
+            "{sort:?}: {:?}",
+            files[0].sort_order_id()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_reported_figures_are_those_of_the_committed_files() {
+    let fixture = three_files(FormatVersion::V2, Str).await;
+    let read: u64 = entries(&fixture)
+        .await
+        .iter()
+        .map(DataFile::file_size_in_bytes)
+        .sum();
+
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    let OperationResult::Succeeded { changes, .. } = result else {
+        panic!("{result:?}")
+    };
+    let written: u64 = entries(&fixture)
+        .await
+        .iter()
+        .map(DataFile::file_size_in_bytes)
+        .sum();
+    assert_eq!(changes.data_files_read, Some(3));
+    assert_eq!(changes.data_bytes_read, Some(read));
+    assert_eq!(changes.data_files_written, Some(1));
+    assert_eq!(changes.data_bytes_written, Some(written));
+    // Not an operation that expires or deletes, so it does not claim zero.
+    assert_eq!(changes.snapshots_expired, None);
+    assert_eq!(changes.bytes_deleted, None);
+}

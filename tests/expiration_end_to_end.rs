@@ -168,7 +168,7 @@ async fn file_cleanup_deletes_only_what_became_unreachable() {
 
     let result = expire_now(&fixture, &snapshot_policy(AGGRESSIVE_DELETING)).await;
     match &result {
-        OperationResult::Succeeded { detail } => {
+        OperationResult::Succeeded { detail, .. } => {
             assert!(detail.contains("files deleted"), "{detail}");
         }
         other => panic!("got {other:?}"),

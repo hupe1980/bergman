@@ -82,10 +82,10 @@
         <h3>Every decision is legible</h3>
         <p>
           Each planned operation carries the measurement that crossed a threshold and
-          the threshold it crossed. <code>policy explain</code> prints every effective
-          value with the layer it came from.
+          the threshold it crossed. When nothing is planned, <code>bergman why</code>
+          shows how far each trigger was, and which setting to change.
         </p>
-        <a class="pillar__link" href="{{ get_url(path='@/docs/policies.md') }}#provenance">See provenance →</a>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/compaction.md') }}#why">Ask why →</a>
       </article>
 
       <article class="pillar">
@@ -219,6 +219,20 @@ bergman plan --format json \
 let plan = bergman.plan().await?;
 let report = bergman.run(&amp;plan).await?;</code></pre>
       </article>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="faq">
+  <div class="wrap">
+    <h2 class="section__title">Questions</h2>
+    <div class="faq">
+      {%- for f in config.extra.faq %}
+      <details class="faq__item">
+        <summary>{{ f.q }}</summary>
+        <p>{{ f.a }} <a href="{{ config.base_url }}/{{ f.link }}">Read more →</a></p>
+      </details>
+      {%- endfor %}
     </div>
   </div>
 </section>
