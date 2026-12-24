@@ -106,6 +106,15 @@ crossed; [`policy explain`](@/docs/policies.md#provenance) shows where each
 threshold came from. Only the files a rewrite would
 [improve](@/docs/compaction.md#eligible) are read — 412, not 480.
 
+Expected an operation that is not there? Ask about the table:
+
+```bash
+bergman why prod.analytics.events
+```
+
+It shows [each measurement beside its threshold](@/docs/compaction.md#why), and
+where the threshold came from.
+
 ## Run it
 
 ```bash

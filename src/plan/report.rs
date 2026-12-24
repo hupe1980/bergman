@@ -70,6 +70,8 @@ pub enum OperationResult {
     Succeeded {
         /// A one-line description of what changed.
         detail: String,
+        /// The same in numbers.
+        changes: Changes,
     },
     /// It ran and found nothing to do.
     ///
@@ -100,6 +102,66 @@ pub enum OperationResult {
     },
 }
 
+/// What an operation changed, counted from what it committed and deleted.
+///
+/// A figure an operation does not produce is absent rather than zero. These are
+/// never estimates; the plan's [`Estimate`](super::Estimate) is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Changes {
+    /// Data files a rewrite replaced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_files_read: Option<u64>,
+    /// Their size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_bytes_read: Option<u64>,
+    /// Data files a rewrite added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_files_written: Option<u64>,
+    /// Their size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_bytes_written: Option<u64>,
+    /// Delete files and deletion vectors the table no longer carries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_files_retired: Option<u64>,
+    /// Manifests before a manifest rewrite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifests_before: Option<u64>,
+    /// Manifests after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifests_after: Option<u64>,
+    /// Snapshots expired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshots_expired: Option<u64>,
+    /// Files removed from storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_deleted: Option<u64>,
+    /// Their size. Manifest lists are not in it: no metadata records how large
+    /// one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_deleted: Option<u64>,
+}
+
+impl std::ops::AddAssign for Changes {
+    fn add_assign(&mut self, other: Self) {
+        let add = |a: &mut Option<u64>, b: Option<u64>| {
+            if let Some(b) = b {
+                *a = Some(a.unwrap_or(0).saturating_add(b));
+            }
+        };
+        add(&mut self.data_files_read, other.data_files_read);
+        add(&mut self.data_bytes_read, other.data_bytes_read);
+        add(&mut self.data_files_written, other.data_files_written);
+        add(&mut self.data_bytes_written, other.data_bytes_written);
+        add(&mut self.delete_files_retired, other.delete_files_retired);
+        add(&mut self.manifests_before, other.manifests_before);
+        add(&mut self.manifests_after, other.manifests_after);
+        add(&mut self.snapshots_expired, other.snapshots_expired);
+        add(&mut self.files_deleted, other.files_deleted);
+        add(&mut self.bytes_deleted, other.bytes_deleted);
+    }
+}
+
 impl OperationResult {
     /// Whether this outcome changed the table.
     pub fn changed_anything(&self) -> bool {
@@ -116,6 +178,17 @@ impl RunReport {
     /// How long the run took.
     pub fn duration(&self) -> chrono::Duration {
         self.finished_at - self.started_at
+    }
+
+    /// What the run changed, summed over every operation.
+    pub fn changes(&self) -> Changes {
+        let mut total = Changes::default();
+        for result in self.operation_results() {
+            if let OperationResult::Succeeded { changes, .. } = result {
+                total += *changes;
+            }
+        }
+        total
     }
 
     /// Operations that changed something.
@@ -176,7 +249,20 @@ impl fmt::Display for RunReport {
         if !self.deferred.is_empty() {
             write!(f, ", {} deferred (budget)", self.deferred.len())?;
         }
-        write!(f, " in {}s", self.duration().num_seconds())
+        write!(f, " in {}s", self.duration().num_seconds())?;
+
+        let total = self.changes();
+        if let (Some(read), Some(written)) = (total.data_files_read, total.data_files_written)
+            && read > 0
+        {
+            write!(f, "; {read} data files became {written}")?;
+        }
+        match total.bytes_deleted {
+            Some(bytes) if bytes > 0 => {
+                write!(f, "; {} reclaimed", crate::util::human_bytes(bytes))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -251,6 +337,7 @@ mod tests {
         let mut r = report(vec![
             OperationResult::Succeeded {
                 detail: "8 snapshots".into(),
+                changes: Default::default(),
             },
             OperationResult::Conflicted {
                 detail: "ref moved".into(),

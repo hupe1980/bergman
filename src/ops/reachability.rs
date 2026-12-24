@@ -19,12 +19,14 @@ use crate::error::{Error, Result};
 /// Every file a table's retained metadata refers to.
 #[derive(Debug, Default, Clone)]
 pub struct ReachableSet {
-    /// Data and delete files.
-    pub data_files: HashSet<String>,
-    /// Manifests and manifest lists.
-    pub metadata_files: HashSet<String>,
-    /// Statistics and partition-statistics files (Puffin).
-    pub statistics_files: HashSet<String>,
+    /// Data and delete files, each with the size its manifest entry records.
+    pub data_files: HashMap<String, u64>,
+    /// Manifests and manifest lists. A manifest list's size is recorded
+    /// nowhere, so it has none.
+    pub metadata_files: HashMap<String, Option<u64>>,
+    /// Statistics and partition-statistics files (Puffin), with their recorded
+    /// sizes.
+    pub statistics_files: HashMap<String, u64>,
     /// Previous and current `metadata.json` files.
     pub metadata_json: HashSet<String>,
 }
@@ -46,19 +48,20 @@ impl ReachableSet {
     /// Whether a path is reachable, comparing normalized forms.
     pub fn contains(&self, path: &str) -> bool {
         let normalized = normalize(path);
-        self.data_files.contains(&normalized)
-            || self.metadata_files.contains(&normalized)
-            || self.statistics_files.contains(&normalized)
+        self.data_files.contains_key(&normalized)
+            || self.metadata_files.contains_key(&normalized)
+            || self.statistics_files.contains_key(&normalized)
             || self.metadata_json.contains(&normalized)
     }
 
-    fn insert_data(&mut self, path: &str) {
-        self.data_files.insert(normalize(path));
+    fn insert_metadata(&mut self, path: &str, size: Option<u64>) {
+        self.metadata_files.insert(normalize(path), size);
     }
+}
 
-    fn insert_metadata(&mut self, path: &str) {
-        self.metadata_files.insert(normalize(path));
-    }
+/// A recorded size, which the spec stores signed.
+fn recorded(size: i64) -> u64 {
+    size.max(0) as u64
 }
 
 /// Normalize a path for comparison.
@@ -124,14 +127,16 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
     // Statistics and partition statistics, which expiration must also clean up
     // and the orphan scanner must never delete.
     for stats in metadata.statistics_iter() {
-        reachable
-            .statistics_files
-            .insert(normalize(&stats.statistics_path));
+        reachable.statistics_files.insert(
+            normalize(&stats.statistics_path),
+            recorded(stats.file_size_in_bytes),
+        );
     }
     for stats in metadata.partition_statistics_iter() {
-        reachable
-            .statistics_files
-            .insert(normalize(&stats.statistics_path));
+        reachable.statistics_files.insert(
+            normalize(&stats.statistics_path),
+            recorded(stats.file_size_in_bytes),
+        );
     }
 
     // Every `metadata.json` the log still names, plus the current one. These
@@ -190,9 +195,9 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
     let mut manifest_paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (list_path, list) in &manifest_lists {
-        reachable.insert_metadata(list_path);
+        reachable.insert_metadata(list_path, None);
         for entry in list.entries() {
-            reachable.insert_metadata(&entry.manifest_path);
+            reachable.insert_metadata(&entry.manifest_path, Some(recorded(entry.manifest_length)));
             if seen.insert(normalize(&entry.manifest_path)) {
                 manifest_paths.push(entry.manifest_path.clone());
             }
@@ -211,7 +216,7 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
         }
     }
 
-    let files: Vec<Vec<String>> = stream::iter(
+    let files: Vec<Vec<(String, u64)>> = stream::iter(
         manifest_paths
             .iter()
             .filter_map(|p| by_path.get(&normalize(p))),
@@ -228,7 +233,7 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
                 manifest
                     .entries()
                     .iter()
-                    .map(|e| e.file_path().to_string())
+                    .map(|e| (normalize(e.file_path()), e.data_file().file_size_in_bytes()))
                     .collect::<Vec<_>>(),
             )
         }
@@ -237,11 +242,7 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
     .try_collect()
     .await?;
 
-    for paths in files {
-        for path in paths {
-            reachable.insert_data(&path);
-        }
-    }
+    reachable.data_files.extend(files.into_iter().flatten());
 
     Ok(reachable)
 }
@@ -325,7 +326,8 @@ mod tests {
     #[test]
     fn reachable_lookup_normalizes_the_query() {
         let mut set = ReachableSet::default();
-        set.insert_data("s3://b/wh/t/data/f.parquet");
+        set.data_files
+            .insert(normalize("s3://b/wh/t/data/f.parquet"), 1);
         // Asked with the other spelling, the answer must still be "reachable".
         assert!(set.contains("s3a://b/wh/t//data/f.parquet"));
         assert!(!set.contains("s3://b/wh/t/data/other.parquet"));

@@ -47,10 +47,10 @@ use futures::StreamExt;
 
 use crate::error::{Error, Result};
 use crate::ops::OpEnv;
-use crate::ops::delete::{announce_and_delete, withhold_beyond};
+use crate::ops::delete::{Doomed, announce_and_delete, withhold_beyond};
 use crate::ops::reachability::{self, ReachableSet};
 use crate::ops::store::ObjectStore;
-use crate::plan::OperationResult;
+use crate::plan::{Changes, OperationResult};
 use crate::policy::{EffectiveOrphans, MIN_ORPHAN_AGE, OrphanMode};
 use crate::util::human_bytes;
 
@@ -148,7 +148,7 @@ pub async fn run(
     let mut listing = store.list(&location).await?;
 
     let mut scanned = 0usize;
-    let mut candidates: Vec<String> = Vec::new();
+    let mut candidates: Vec<Doomed> = Vec::new();
     let mut orphan_bytes = 0u64;
     let mut foreign_root: Option<String> = None;
     // Check 8's evidence: how many of the table's own live files this listing
@@ -203,7 +203,10 @@ pub async fn run(
         }
 
         orphan_bytes += object.size;
-        candidates.push(object.path);
+        candidates.push(Doomed {
+            path: object.path,
+            bytes: Some(object.size),
+        });
     }
 
     if let Some(nested) = &foreign_root {
@@ -304,10 +307,19 @@ pub async fn run(
     outcome.deleted = deletion.deleted;
     outcome.failed = deletion.failed;
 
+    if outcome.deleted == 0 {
+        return Ok(OperationResult::Failed {
+            error: format!(
+                "none of {} orphans could be deleted; the credential may lack delete on {location}",
+                outcome.failed
+            ),
+        });
+    }
+
     let mut detail = format!(
         "{} orphans deleted ({}) from {scanned} objects",
         outcome.deleted,
-        human_bytes(outcome.orphan_bytes)
+        human_bytes(deletion.deleted_bytes)
     );
     if outcome.reprieved > 0 {
         detail.push_str(&format!(
@@ -325,7 +337,14 @@ pub async fn run(
         detail.push_str(&format!(", {} could not be deleted", outcome.failed));
     }
 
-    Ok(OperationResult::Succeeded { detail })
+    Ok(OperationResult::Succeeded {
+        detail,
+        changes: Changes {
+            files_deleted: Some(deletion.deleted as u64),
+            bytes_deleted: Some(deletion.deleted_bytes),
+            ..Default::default()
+        },
+    })
 }
 
 /// The refusal check 5 produces, however it was detected.
@@ -397,11 +416,11 @@ pub fn nested_table_root(location: &str, path: &str) -> Option<String> {
 /// Split out from [`run`] so the TOCTOU rule can be tested directly; it is the
 /// check most likely to be quietly broken by a refactor, because nothing fails
 /// when it is missing until a table is corrupted.
-fn reverify(candidates: Vec<String>, reachable_now: &ReachableSet) -> (Vec<String>, usize) {
+fn reverify(candidates: Vec<Doomed>, reachable_now: &ReachableSet) -> (Vec<Doomed>, usize) {
     let before = candidates.len();
-    let doomed: Vec<String> = candidates
+    let doomed: Vec<Doomed> = candidates
         .into_iter()
-        .filter(|path| !reachable_now.contains(path))
+        .filter(|d| !reachable_now.contains(&d.path))
         .collect();
     let reprieved = before - doomed.len();
     (doomed, reprieved)
@@ -415,9 +434,16 @@ mod tests {
     fn reachable_with(paths: &[&str]) -> ReachableSet {
         let mut set = ReachableSet::default();
         for path in paths {
-            set.data_files.insert(normalize(path));
+            set.data_files.insert(normalize(path), 1);
         }
         set
+    }
+
+    fn doomed(path: &str) -> Doomed {
+        Doomed {
+            path: path.to_string(),
+            bytes: Some(1),
+        }
     }
 
     #[test]
@@ -425,13 +451,13 @@ mod tests {
         // The scan said these were garbage; a commit landed in between and made
         // one of them live. Deleting it would corrupt the table.
         let candidates = vec![
-            "s3://b/wh/t/data/a.parquet".to_string(),
-            "s3://b/wh/t/data/b.parquet".to_string(),
+            doomed("s3://b/wh/t/data/a.parquet"),
+            doomed("s3://b/wh/t/data/b.parquet"),
         ];
         let now_reachable = reachable_with(&["s3://b/wh/t/data/b.parquet"]);
 
-        let (doomed, reprieved) = reverify(candidates, &now_reachable);
-        assert_eq!(doomed, vec!["s3://b/wh/t/data/a.parquet"]);
+        let (kill, reprieved) = reverify(candidates, &now_reachable);
+        assert_eq!(kill, vec![doomed("s3://b/wh/t/data/a.parquet")]);
         assert_eq!(reprieved, 1);
     }
 
@@ -439,19 +465,19 @@ mod tests {
     fn reverification_compares_normalized_paths() {
         // The listing spells it `s3://`, the metadata `s3a://`. A comparison
         // that missed that would delete a live file.
-        let candidates = vec!["s3://b/wh/t/data/a.parquet".to_string()];
+        let candidates = vec![doomed("s3://b/wh/t/data/a.parquet")];
         let now_reachable = reachable_with(&["s3a://b/wh/t//data/a.parquet"]);
 
-        let (doomed, reprieved) = reverify(candidates, &now_reachable);
-        assert!(doomed.is_empty());
+        let (kill, reprieved) = reverify(candidates, &now_reachable);
+        assert!(kill.is_empty());
         assert_eq!(reprieved, 1);
     }
 
     #[test]
     fn reverification_keeps_everything_when_nothing_became_reachable() {
-        let candidates = vec!["s3://b/wh/t/data/a.parquet".to_string()];
-        let (doomed, reprieved) = reverify(candidates.clone(), &ReachableSet::default());
-        assert_eq!(doomed, candidates);
+        let candidates = vec![doomed("s3://b/wh/t/data/a.parquet")];
+        let (kill, reprieved) = reverify(candidates.clone(), &ReachableSet::default());
+        assert_eq!(kill, candidates);
         assert_eq!(reprieved, 0);
     }
 

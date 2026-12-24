@@ -1,6 +1,6 @@
 +++
 title = "Status"
-description = "What Bergman executes, what it refuses, and why it owns its commit layer."
+description = "What Bergman supports today: Iceberg format v1, v2 and v3, the four maintenance operations, and every kind of table it refuses, with the reason."
 weight = 2
 +++
 Bergman is pre-1.0, built on `iceberg-rust` 0.11.0, MSRV Rust 1.95. All four
@@ -30,6 +30,7 @@ healthy.
 | **Encrypted tables** (`encryption.key-id`) | Manifests and manifest lists are encrypted, and Bergman holds no key-management client. Snapshot expiration still runs; it needs no manifest |
 | **Anything but Parquet** | Checked per table *and* per file, since a table can hold files in a format other than the one it writes |
 | **Rewriting across a partition-spec change** | Output is written under the current spec; replacing files partitioned differently would mis-file every row |
+| **A schema history `iceberg` 0.11.0 misreads** | A renamed or moved nested field, a type change such as `date` to `timestamp`: old files would be read back with wrong values. Compaction only; [which changes](@/docs/compaction.md#schema-changes) |
 | **Any branch but `main`** | A commit moving `main` to a snapshot descending from something else is not maintenance |
 | **A v3 data file without lineage columns** | The snapshot producer refuses an added v3 file lacking `_row_id` and `_last_updated_sequence_number`, naming the file |
 

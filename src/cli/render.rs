@@ -2,10 +2,10 @@
 
 use comfy_table::{Cell, Table, presets};
 
-use crate::cli::Format;
+use crate::cli::{Format, plural};
 use crate::error::Result;
 use crate::health::TableHealth;
-use crate::plan::{MaintenancePlan, OperationResult, RunReport};
+use crate::plan::{MaintenancePlan, OperationResult, RunReport, TableWhy};
 use crate::policy::{Decision, TableRef};
 use crate::util::{human_bytes, human_duration};
 
@@ -116,7 +116,11 @@ pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
     // and printing "nothing to do" over them is exactly the silence the whole
     // notes mechanism exists to prevent.
     if plan.is_empty() && plan.notes().next().is_none() {
-        println!("Nothing to do. {} tables examined.", plan.uneventful.len());
+        println!(
+            "Nothing to do. {} examined.",
+            plural(plan.uneventful.len(), "table")
+        );
+        print!("{}", uneventful_text(plan));
         return Ok(());
     }
 
@@ -165,7 +169,97 @@ pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
         plan.operation_count(),
         human_bytes(plan.total_input_bytes()),
     );
+    print!("{}", uneventful_text(plan));
     Ok(())
+}
+
+/// The tables with no work that are not simply fine: ones that could not be
+/// examined, and ones whose compaction keeps waiting for a pause in writes.
+fn uneventful_text(plan: &MaintenancePlan) -> String {
+    use crate::plan::UneventfulReason;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for u in &plan.uneventful {
+        let _ = match &u.reason {
+            UneventfulReason::Failed { error } => {
+                writeln!(out, "  {} could not be examined: {error}", u.table)
+            }
+            UneventfulReason::Settling => writeln!(
+                out,
+                "  {} is due and still being written; see `bergman why {}`",
+                u.table, u.table
+            ),
+            _ => Ok(()),
+        };
+    }
+    out
+}
+
+/// Render `bergman why`.
+pub fn why(why: &TableWhy, format: Format) -> Result<()> {
+    if format == Format::Json {
+        println!("{}", serde_json::to_string_pretty(why).unwrap_or_default());
+        return Ok(());
+    }
+    print!("{}", why_text(why));
+    Ok(())
+}
+
+/// One paragraph per operation: the verdict, then each measurement beside what
+/// it had to reach and who said so.
+fn why_text(why: &TableWhy) -> String {
+    use crate::plan::{UneventfulReason, Verdict};
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = write!(out, "{}", why.table);
+    let _ = match (&why.not_maintained, &why.matched_rule) {
+        (Some(UneventfulReason::Skipped { pattern }), _) => {
+            writeln!(out, ": excluded by rule \"{pattern}\"")
+        }
+        (Some(_), _) => writeln!(out, ": no rule matches; not maintained"),
+        (None, Some(rule)) => writeln!(out, "  (rule \"{rule}\")"),
+        (None, None) => writeln!(out),
+    };
+
+    for op in &why.operations {
+        let because = match &op.verdict {
+            Verdict::Planned { reason }
+            | Verdict::Refused { reason }
+            | Verdict::Waiting { reason }
+            | Verdict::NotTriggered { reason } => reason.clone(),
+            Verdict::Disabled { setting, from } => format!("{setting} = false, from {from}"),
+        };
+        let _ = writeln!(out, "\n{}: {}", op.kind, op.verdict.as_str());
+        let _ = writeln!(out, "  {because}");
+        if let Some(partition) = &op.partition {
+            let _ = writeln!(out, "  partition {partition}");
+        }
+        if op.evidence.is_empty() {
+            continue;
+        }
+        let mut t = table();
+        t.set_header(vec!["", "MEASURED", "", "NEEDS", "SETTING", "FROM"]);
+        for e in &op.evidence {
+            t.add_row(vec![
+                Cell::new(if e.met { "✓" } else { "·" }),
+                Cell::new(&e.what),
+                Cell::new(e.measured.to_string()),
+                Cell::new(e.needed.to_string()),
+                Cell::new(&e.setting),
+                Cell::new(e.from.to_string()),
+            ]);
+        }
+        for line in t.to_string().lines() {
+            let _ = writeln!(out, "  {}", line.trim_end());
+        }
+    }
+
+    for note in &why.notes {
+        let _ = writeln!(out, "\nnote: {note}");
+    }
+    out
 }
 
 /// Render `bergman run`.
@@ -185,7 +279,7 @@ pub fn report(report: &RunReport, format: Format) -> Result<()> {
         }
         for op in &table_outcome.operations {
             let (marker, detail) = match &op.result {
-                OperationResult::Succeeded { detail } => ("ok", detail.clone()),
+                OperationResult::Succeeded { detail, .. } => ("ok", detail.clone()),
                 OperationResult::NoOp { detail } => ("--", detail.clone()),
                 OperationResult::Refused { reason } => ("XX", reason.clone()),
                 OperationResult::Conflicted { detail } => ("<>", detail.clone()),
@@ -476,7 +570,7 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
         out,
         "daemon up {}, {} finished",
         ago(s.started_at),
-        super::plural(s.cycles as usize, "cycle")
+        plural(s.cycles as usize, "cycle")
     );
     match (&s.running, &s.next) {
         (Some(r), _) => {
@@ -549,7 +643,7 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
             }
             for op in &t.outcome.operations {
                 let (marker, detail) = match &op.result {
-                    OperationResult::Succeeded { detail } => ("ok", detail),
+                    OperationResult::Succeeded { detail, .. } => ("ok", detail),
                     OperationResult::NoOp { detail } => ("--", detail),
                     OperationResult::Refused { reason } => ("XX", reason),
                     OperationResult::Conflicted { detail } => ("<>", detail),
@@ -571,7 +665,7 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
         let _ = writeln!(
             out,
             "{} need{} attention.",
-            super::plural(attention.len(), "table"),
+            plural(attention.len(), "table"),
             if attention.len() == 1 { "s" } else { "" }
         );
     }
@@ -629,6 +723,7 @@ mod tests {
                     "a",
                     OperationResult::Succeeded {
                         detail: "12 files into 1".into(),
+                        changes: Default::default(),
                     },
                     vec![],
                 ),
@@ -671,5 +766,63 @@ mod tests {
         assert!(text.contains("FAILED: catalog unreachable"), "{text}");
         assert!(!text.contains("Nothing needs attention"), "{text}");
         assert!(status.needs_attention());
+    }
+
+    #[test]
+    fn why_shows_each_measurement_beside_what_it_needed_and_who_said_so() {
+        use crate::plan::{Evidence, Explanation, Measure, Verdict};
+        use crate::policy::Provenance;
+
+        let why = TableWhy {
+            table: TableRef::new("prod", ["db"], "events"),
+            matched_rule: Some("prod.**".into()),
+            not_maintained: None,
+            operations: vec![Explanation {
+                kind: OperationKind::Compact,
+                verdict: Verdict::NotTriggered {
+                    reason: "no trigger fired in 3 partitions; this one is nearest".into(),
+                },
+                partition: Some("day=2026-11-20".into()),
+                evidence: vec![Evidence {
+                    what: "files below 384 MiB".into(),
+                    measured: Measure::Ratio(0.25),
+                    needed: Measure::Ratio(0.3),
+                    met: false,
+                    setting: "compaction.trigger.small_file_ratio".into(),
+                    from: Provenance::IcebergDefault,
+                }],
+            }],
+            notes: vec![],
+        };
+        let text = why_text(&why);
+        assert!(text.contains("compact: not triggered"), "{text}");
+        assert!(text.contains("partition day=2026-11-20"), "{text}");
+        let row = text.lines().find(|l| l.contains("384 MiB")).unwrap();
+        for cell in ["·", "25%", "30%", "compaction.trigger.small_file_ratio"] {
+            assert!(row.contains(cell), "{cell} is not in {row}");
+        }
+
+        // The same facts as fields.
+        let json = serde_json::to_value(&why).unwrap();
+        let op = &json["operations"][0];
+        assert_eq!(op["verdict"], "not-triggered");
+        assert_eq!(op["evidence"][0]["measured"]["value"], 0.25);
+    }
+
+    #[test]
+    fn a_plan_with_nothing_to_do_still_names_the_table_that_keeps_waiting() {
+        use crate::plan::{Uneventful, UneventfulReason};
+        let plan = |reason| MaintenancePlan {
+            uneventful: vec![Uneventful {
+                table: TableRef::new("prod", ["db"], "events"),
+                reason,
+            }],
+            generated_at: at(9, 0),
+            tables: vec![],
+            deferred: vec![],
+        };
+        assert_eq!(uneventful_text(&plan(UneventfulReason::Healthy)), "");
+        let text = uneventful_text(&plan(UneventfulReason::Settling));
+        assert!(text.contains("bergman why prod.db.events"), "{text}");
     }
 }

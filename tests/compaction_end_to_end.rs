@@ -281,10 +281,7 @@ async fn a_table_that_conflicts_every_time_is_left_alone() {
 
     // Reported, not silently swallowed.
     match &result {
-        OperationResult::NoOp { detail } => assert!(
-            detail.contains("replan") || detail.contains("conflict"),
-            "{detail}"
-        ),
+        OperationResult::Conflicted { detail } => assert!(detail.contains("replan"), "{detail}"),
         other => panic!("expected the conflict to be reported, got {other:?}"),
     }
 
@@ -1069,11 +1066,11 @@ async fn a_table_that_keeps_failing_stops_rewriting_itself() {
     let attempts = fixture.committer.attempt_count() - attempts_before;
 
     match &result {
-        OperationResult::NoOp { detail } => assert!(
+        OperationResult::Conflicted { detail } => assert!(
             detail.contains("failed in a row"),
             "the operator has to learn why the rest were left: {detail}"
         ),
-        other => panic!("expected a no-op with a reason, got {other:?}"),
+        other => panic!("expected a conflict with a reason, got {other:?}"),
     }
 
     // Three groups, each retrying up to the commit budget — and then it stops,

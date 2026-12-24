@@ -54,3 +54,6 @@ concepts/
 
 # Build output for the container image (see `just image`).
 dist/
+
+# Bug reports and feature requests drafted for other projects.
+/FEEDBACK_*.md

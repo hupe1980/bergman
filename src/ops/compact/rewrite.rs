@@ -112,6 +112,7 @@ pub(super) async fn rewrite_group(
     }
 
     let mut stream = df.execute_stream().await.map_err(datafusion_error)?;
+    super::writer::check_columns(table, &stream.schema())?;
     let mut writer = super::writer::open(table, group, target).await?;
     let mut rows = 0u64;
 
@@ -129,6 +130,7 @@ pub(super) async fn rewrite_group(
         .await
         .map_err(|e| Error::Storage(Box::new(e)))?;
 
+    let files = super::manifest_entry::finish(files, table.metadata(), sort)?;
     Ok(Written { files, rows })
 }
 

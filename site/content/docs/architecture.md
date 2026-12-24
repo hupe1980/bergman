@@ -161,7 +161,8 @@ broken:
    table's `next-row-id`. An added v3 data file without the lineage columns is
    refused by name. See [Compaction](@/docs/compaction.md#format-v3).
 
-The snapshot producer also refuses encrypted tables. Bergman maintains only
+The snapshot producer also refuses encrypted tables, and replacing files across a
+[schema change that could be misread](@/docs/compaction.md#schema-changes). Bergman maintains only
 `main`: a table whose current snapshot is not `main`'s head is refused.
 
 ### Re-packing manifests clusters by partition

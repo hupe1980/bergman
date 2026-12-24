@@ -40,7 +40,7 @@ use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 
 use crate::obs::{MaintenanceObserver, OperationContext};
-use crate::plan::OperationResult;
+use crate::plan::{Changes, OperationResult};
 
 /// The labels an operation metric carries.
 ///
@@ -63,20 +63,20 @@ pub struct OperationLabels {
     pub outcome: String,
 }
 
-/// The labels the deletion counter carries.
+/// The labels the counters of work done carry.
 ///
-/// No `outcome`: this counts files a deletion was *announced* for, which has no
-/// outcome of its own. Reusing the operation label set and inventing a value
+/// No `outcome`: only what an operation changed is counted, and a deletion is
+/// counted when it is *announced*, which has no outcome of its own. Reusing the operation label set and inventing a value
 /// for it would put a series under `outcome="attempted"` alongside the real
 /// outcomes, where it would silently corrupt any `sum by (outcome)` an operator
 /// writes.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct DeletionLabels {
+pub struct WorkLabels {
     /// The catalog, as named in configuration.
     pub catalog: String,
     /// The namespace the table lives in, dotted.
     pub namespace: String,
-    /// Which operation announced the deletion.
+    /// Which operation did it.
     pub operation: String,
 }
 
@@ -99,7 +99,9 @@ pub const OVERFLOW_NAMESPACE: &str = "<over-cardinality-cap>";
 pub struct Metrics {
     operations: Family<OperationLabels, Counter>,
     duration: Family<OperationLabels, Histogram>,
-    files_deleted: Family<DeletionLabels, Counter>,
+    files_deleted: Family<WorkLabels, Counter>,
+    /// One counter per figure in [`Changes`].
+    changes: Vec<(Figure, Family<WorkLabels, Counter>)>,
     /// The namespaces that have a series of their own, and whether the cap has
     /// already been reported.
     ///
@@ -139,7 +141,7 @@ impl Metrics {
             duration.clone(),
         );
 
-        let files_deleted = Family::<DeletionLabels, Counter>::default();
+        let files_deleted = Family::<WorkLabels, Counter>::default();
         registry.register(
             "bergman_files_deletion_announced",
             "Files a maintenance deletion was announced for, counted before the \
@@ -147,10 +149,20 @@ impl Metrics {
             files_deleted.clone(),
         );
 
+        let changes = CHANGES
+            .iter()
+            .map(|(name, help, figure)| {
+                let family = Family::<WorkLabels, Counter>::default();
+                registry.register(*name, *help, family.clone());
+                (*figure, family)
+            })
+            .collect();
+
         Self {
             operations,
             duration,
             files_deleted,
+            changes,
             namespaces: std::sync::Mutex::new((std::collections::HashSet::new(), false)),
             registry: Arc::new(std::sync::Mutex::new(registry)),
         }
@@ -214,14 +226,67 @@ impl Metrics {
         }
     }
 
-    fn deletion_labels(&self, ctx: OperationContext<'_>) -> DeletionLabels {
-        DeletionLabels {
+    fn work_labels(&self, ctx: OperationContext<'_>) -> WorkLabels {
+        WorkLabels {
             catalog: ctx.table.catalog.clone(),
             namespace: self.namespace_label(ctx.table.namespace.join(".")),
             operation: ctx.kind.as_str().to_string(),
         }
     }
 }
+
+/// A figure's metric name, help text, and where to read it.
+type ChangeMetric = (&'static str, &'static str, Figure);
+type Figure = fn(&Changes) -> Option<u64>;
+
+/// What maintenance bought. Counted from what an operation committed and
+/// deleted; the exposition adds `_total`.
+const CHANGES: &[ChangeMetric] = &[
+    (
+        "bergman_data_files_read",
+        "Data files a rewrite replaced",
+        |c| c.data_files_read,
+    ),
+    (
+        "bergman_data_read_bytes",
+        "Size of the data files a rewrite replaced",
+        |c| c.data_bytes_read,
+    ),
+    (
+        "bergman_data_files_written",
+        "Data files a rewrite added",
+        |c| c.data_files_written,
+    ),
+    (
+        "bergman_data_written_bytes",
+        "Size of the data files a rewrite added",
+        |c| c.data_bytes_written,
+    ),
+    (
+        "bergman_delete_files_retired",
+        "Delete files and deletion vectors tables no longer carry",
+        |c| c.delete_files_retired,
+    ),
+    (
+        "bergman_manifests_merged",
+        "Manifests a manifest rewrite did away with",
+        |c| Some(c.manifests_before?.saturating_sub(c.manifests_after?)),
+    ),
+    ("bergman_snapshots_expired", "Snapshots expired", |c| {
+        c.snapshots_expired
+    }),
+    ("bergman_files_deleted", "Files removed from storage", |c| {
+        c.files_deleted
+    }),
+    (
+        "bergman_deleted_bytes",
+        "Size of the files removed from storage, manifest lists excepted",
+        |c| c.bytes_deleted,
+    ),
+];
+
+/// Every name [`outcome_label`] gives.
+const OUTCOMES: [&str; 5] = ["succeeded", "no-op", "refused", "conflicted", "failed"];
 
 /// The outcome name a metric is labelled with.
 fn outcome_label(result: &OperationResult) -> &'static str {
@@ -242,11 +307,25 @@ impl MaintenanceObserver for Metrics {
         result: &OperationResult,
         elapsed: std::time::Duration,
     ) {
+        // Every outcome is exposed from the first one on. `increase()` cannot
+        // see a series that starts at 1, which would hide a first failure.
+        for outcome in OUTCOMES {
+            let _ = self.operations.get_or_create(&self.labels(ctx, outcome));
+        }
         let labels = self.labels(ctx, outcome_label(result));
         self.operations.get_or_create(&labels).inc();
         self.duration
             .get_or_create(&labels)
             .observe(elapsed.as_secs_f64());
+
+        if let OperationResult::Succeeded { changes, .. } = result {
+            let labels = self.work_labels(ctx);
+            for (figure, family) in &self.changes {
+                if let Some(n) = figure(changes) {
+                    family.get_or_create(&labels).inc_by(n);
+                }
+            }
+        }
     }
 
     async fn deleting_files(&self, ctx: OperationContext<'_>, paths: &[String]) {
@@ -254,7 +333,7 @@ impl MaintenanceObserver for Metrics {
         // that died mid-delete still shows the attempt — which is the number
         // worth alerting on.
         self.files_deleted
-            .get_or_create(&self.deletion_labels(ctx))
+            .get_or_create(&self.work_labels(ctx))
             .inc_by(paths.len() as u64);
     }
 }
@@ -287,6 +366,7 @@ mod tests {
         for result in [
             OperationResult::Succeeded {
                 detail: "ok".into(),
+                changes: Default::default(),
             },
             OperationResult::Failed {
                 error: "boom".into(),
@@ -344,6 +424,7 @@ mod tests {
                     ctx(&table),
                     &OperationResult::Succeeded {
                         detail: "ok".into(),
+                        changes: Default::default(),
                     },
                     Duration::from_secs(1),
                 )
@@ -354,6 +435,7 @@ mod tests {
         let distinct = encoded
             .lines()
             .filter(|line| line.starts_with("bergman_operations_total{"))
+            .filter(|line| line.contains(r#"outcome="succeeded""#))
             .count();
         assert_eq!(
             distinct,
@@ -385,6 +467,7 @@ mod tests {
                     ctx(table),
                     &OperationResult::Succeeded {
                         detail: "ok".into(),
+                        changes: Default::default(),
                     },
                     Duration::from_secs(1),
                 )
@@ -400,7 +483,7 @@ mod tests {
         let encoded = metrics.encode();
         let line = encoded
             .lines()
-            .find(|l| l.contains(r#"namespace="first""#))
+            .find(|l| l.contains(r#"namespace="first""#) && l.contains(r#""succeeded""#))
             .unwrap_or_else(|| panic!("the early namespace lost its series:\n{encoded}"));
         assert!(
             line.trim_end().ends_with(" 2"),
@@ -417,6 +500,7 @@ mod tests {
                 ctx(&table),
                 &OperationResult::Succeeded {
                     detail: "ok".into(),
+                    changes: Default::default(),
                 },
                 Duration::from_secs(1),
             )
@@ -454,6 +538,7 @@ mod tests {
                 ctx(&table),
                 &OperationResult::Succeeded {
                     detail: "ok".into(),
+                    changes: Default::default(),
                 },
                 Duration::from_secs(1),
             )
@@ -491,5 +576,120 @@ mod tests {
             "{encoded}"
         );
         assert!(!encoded.contains("attempted"), "{encoded}");
+    }
+
+    #[tokio::test]
+    async fn a_first_failure_is_an_increase_and_not_a_new_series() {
+        let metrics = Metrics::new();
+        let table = TableRef::new("prod", ["db"], "t");
+        let ok = OperationResult::NoOp { detail: "".into() };
+        metrics
+            .operation_finished(ctx(&table), &ok, Duration::from_secs(1))
+            .await;
+        let encoded = metrics.encode();
+        for outcome in OUTCOMES {
+            let count = u8::from(outcome == "no-op");
+            let line = format!(r#"operation="compact",outcome="{outcome}"}} {count}"#);
+            assert!(encoded.contains(&line), "{line} is not in\n{encoded}");
+        }
+    }
+
+    /// One succeeded operation carrying every figure, each a different number.
+    async fn recorded() -> String {
+        let metrics = Metrics::new();
+        let result = OperationResult::Succeeded {
+            detail: "ok".into(),
+            changes: Changes {
+                data_files_read: Some(101),
+                data_bytes_read: Some(102),
+                data_files_written: Some(103),
+                data_bytes_written: Some(104),
+                delete_files_retired: Some(105),
+                manifests_before: Some(116),
+                manifests_after: Some(10),
+                snapshots_expired: Some(107),
+                files_deleted: Some(108),
+                bytes_deleted: Some(109),
+            },
+        };
+        let table = TableRef::new("prod", ["db"], "orders");
+        metrics
+            .operation_finished(ctx(&table), &result, Duration::from_secs(1))
+            .await;
+        metrics.encode()
+    }
+
+    #[tokio::test]
+    async fn every_figure_an_operation_reports_is_counted_without_naming_the_table() {
+        let encoded = recorded().await;
+        for (n, (name, ..)) in (101..).zip(CHANGES) {
+            let line =
+                format!(r#"{name}_total{{catalog="prod",namespace="db",operation="compact"}} {n}"#);
+            assert!(encoded.contains(&line), "{line} is not in\n{encoded}");
+        }
+        assert!(!encoded.contains("orders"), "{encoded}");
+    }
+
+    #[tokio::test]
+    async fn a_figure_an_operation_does_not_have_is_absent_rather_than_zero() {
+        let metrics = Metrics::new();
+        let table = TableRef::new("prod", ["db"], "t");
+        let result = OperationResult::Succeeded {
+            detail: "ok".into(),
+            changes: Changes {
+                snapshots_expired: Some(2),
+                ..Default::default()
+            },
+        };
+        metrics
+            .operation_finished(ctx(&table), &result, Duration::from_secs(1))
+            .await;
+        let encoded = metrics.encode();
+        assert!(encoded.contains("bergman_snapshots_expired_total{"));
+        assert!(!encoded.contains("bergman_data_files_read_total{"));
+    }
+
+    /// The shipped dashboard: a panel over a metric that was renamed is blank
+    /// rather than broken, and nobody notices a blank panel.
+    #[tokio::test]
+    async fn the_grafana_dashboard_queries_only_what_the_exposition_has() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/packaging/grafana/bergman.json"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let dashboard: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let encoded = recorded().await;
+
+        let mut queries: Vec<&str> = dashboard["templating"]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["definition"].as_str())
+            .collect();
+        for panel in dashboard["panels"].as_array().unwrap() {
+            for target in panel["targets"].as_array().unwrap() {
+                queries.push(target["expr"].as_str().unwrap());
+            }
+        }
+
+        let mut names = 0;
+        for query in queries {
+            assert!(
+                !query.contains("table=") && !query.contains("(table"),
+                "{query}"
+            );
+            for name in query
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|word| word.starts_with("bergman_"))
+            {
+                names += 1;
+                assert!(
+                    encoded.contains(&format!("{name}{{")),
+                    "{name} is queried and not exposed"
+                );
+            }
+        }
+        assert!(names > 10, "found only {names} metric names to check");
     }
 }

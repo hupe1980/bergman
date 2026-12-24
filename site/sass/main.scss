@@ -315,7 +315,7 @@ img, svg { max-width: 100%; }
 .engine h3 { font-size: 1rem; margin-bottom: .2rem; }
 .engine p { margin: 0; font-size: .85rem; color: var(--text-muted); }
 
-.shapes { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.shapes { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
 .shape {
   background: var(--bg-raised); border: 1px solid var(--border);
   border-radius: var(--radius-lg); padding: 1.5rem;
@@ -584,3 +584,9 @@ img, svg { max-width: 100%; }
   .docs { grid-template-columns: 1fr; }
   body { font-size: 11pt; }
 }
+
+// Landing-page questions. <details> keeps every answer in the HTML, open or not.
+.faq { border-top: 1px solid var(--border); }
+.faq__item { border-bottom: 1px solid var(--border); padding: 1rem 0; }
+.faq__item summary { cursor: pointer; font-weight: 600; }
+.faq__item p { margin: .75rem 0 0; color: var(--text-muted); max-width: 46rem; }

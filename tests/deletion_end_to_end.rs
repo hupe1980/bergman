@@ -385,7 +385,7 @@ async fn the_blast_radius_ceiling_leaves_the_rest_for_the_next_scan() {
         .unwrap();
 
     let detail = match &result {
-        OperationResult::Succeeded { detail } => detail.clone(),
+        OperationResult::Succeeded { detail, .. } => detail.clone(),
         other => panic!("expected success, got {other:?}"),
     };
     assert!(detail.contains("4 orphans deleted"), "got: {detail}");
@@ -397,4 +397,59 @@ async fn the_blast_radius_ceiling_leaves_the_rest_for_the_next_scan() {
         .filter(|p| p.contains("orphan-"))
         .count();
     assert_eq!(left, 6, "the ceiling must withhold rather than delete");
+}
+
+/// A store that refuses to delete any path containing `keep`.
+#[derive(Debug)]
+struct Refusing<'a> {
+    inner: &'a InMemoryStore,
+    keep: &'static str,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Refusing<'_> {
+    async fn list<'a>(&'a self, prefix: &str) -> bergman::Result<bergman::ops::store::Listing<'a>> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[async_trait::async_trait]
+impl bergman::ops::delete::FileDeleter for Refusing<'_> {
+    async fn delete(&self, path: &str) -> bergman::Result<()> {
+        if path.contains(self.keep) {
+            return Err(bergman::Error::config("access denied"));
+        }
+        self.inner.delete(path).await
+    }
+}
+
+#[tokio::test]
+async fn the_bytes_reported_are_those_of_the_files_that_went() {
+    let fixture = seeded().await;
+    let old = Utc::now() - Duration::days(30);
+    let orphans = ["a", "b", "locked"].map(|n| format!("{}/data/{n}.parquet", fixture.location()));
+    let store = store_for(&fixture, &orphans.each_ref().map(|p| (p.as_str(), old))).await;
+
+    // `store_for` makes every extra object 2048 bytes.
+    let one_locked = Refusing {
+        inner: &store,
+        keep: "locked",
+    };
+    let result = scan(&fixture, &one_locked, &orphan_policy(DELETING))
+        .await
+        .unwrap();
+    let OperationResult::Succeeded { changes, .. } = &result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(changes.files_deleted, Some(2));
+    assert_eq!(changes.bytes_deleted, Some(2 * 2048));
+
+    // Only the locked one is left, and removing nothing is not a success.
+    let result = scan(&fixture, &one_locked, &orphan_policy(DELETING))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, OperationResult::Failed { .. }),
+        "{result:?}"
+    );
 }

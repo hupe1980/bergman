@@ -44,7 +44,7 @@ use uuid::Uuid;
 use crate::commit::{BranchRetention, SnapshotProducer, TableCommitter};
 use crate::error::{Error, Result};
 use crate::ops::{MAX_COMMIT_ATTEMPTS, OpEnv, retry_delay};
-use crate::plan::OperationResult;
+use crate::plan::{Changes, OperationResult};
 use crate::policy::EffectiveManifests;
 use crate::util::human_bytes;
 
@@ -214,6 +214,11 @@ async fn attempt_rewrite(
             "{before} manifests ({}) re-packed into {after}",
             human_bytes(bytes_before)
         ),
+        changes: Changes {
+            manifests_before: Some(before as u64),
+            manifests_after: Some(after as u64),
+            ..Default::default()
+        },
     })
 }
 

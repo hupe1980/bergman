@@ -63,6 +63,67 @@ impl LocationGenerator for TableLocations {
     }
 }
 
+/// Refuse a stream whose columns are not the write schema's, field id by field id.
+///
+/// The Parquet writer pairs columns by position and checks only their types, so
+/// two columns of one type in the wrong places are written under each other's
+/// names, and no row count or type check notices.
+pub(super) fn check_columns(
+    table: &Table,
+    stream: &datafusion::arrow::datatypes::Schema,
+) -> Result<()> {
+    compare_columns(write_schema(table.metadata())?.as_ref(), stream)
+        .map_err(|why| Error::refused("compact", table.identifier().to_string(), why))
+}
+
+fn compare_columns(
+    write: &iceberg::spec::Schema,
+    stream: &datafusion::arrow::datatypes::Schema,
+) -> std::result::Result<(), String> {
+    let expected = iceberg::arrow::schema_to_arrow_schema(write).map_err(|e| e.to_string())?;
+    let (got, want) = (field_ids(stream.fields()), field_ids(expected.fields()));
+    if got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "the rewrite read columns with field ids {got:?} where the table's schema has \
+         {want:?}; writing them would file values under the wrong columns"
+    ))
+}
+
+/// Every field id in declaration order, nested ones included. `None` stands for
+/// a field that carries no id, which matches nothing.
+fn field_ids(fields: &datafusion::arrow::datatypes::Fields) -> Vec<Option<i32>> {
+    use datafusion::arrow::datatypes::{DataType, Fields};
+
+    fn walk(fields: &Fields, out: &mut Vec<Option<i32>>) {
+        for field in fields {
+            out.push(
+                field
+                    .metadata()
+                    .get(parquet::arrow::PARQUET_FIELD_ID_META_KEY)
+                    .and_then(|id| id.parse().ok()),
+            );
+            match field.data_type() {
+                DataType::Struct(children) => walk(children, out),
+                DataType::List(child) | DataType::LargeList(child) => {
+                    walk(&Fields::from(vec![child.clone()]), out);
+                }
+                // The `entries` struct is Arrow's own and has no field id.
+                DataType::Map(entries, _) => {
+                    if let DataType::Struct(children) = entries.data_type() {
+                        walk(children, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(fields, &mut out);
+    out
+}
+
 /// Open a writer for one file group.
 pub(super) async fn open(
     table: &Table,
@@ -230,7 +291,14 @@ fn writer_properties(
         ),
     };
 
-    let mut builder = WriterProperties::builder().set_compression(compression);
+    let mut builder = WriterProperties::builder()
+        .set_compression(compression)
+        // Exact, whatever their length. parquet cuts statistics at 64 bytes by
+        // default and `iceberg` 0.11.0 leaves a row group whose bound was cut out
+        // of the file's bound, which then excludes that row group's rows and
+        // hides them from every reader that prunes. `manifest_entry` shortens
+        // the file's bounds afterwards, rounding the right way.
+        .set_statistics_truncate_length(None);
 
     // Row-group and page sizes decide how much a reader must fetch to answer a
     // predicate. A rewrite that ignored them would undo whatever the table's
@@ -388,5 +456,31 @@ mod tests {
                 .bloom_filter_properties(&ColumnPath::from("id"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_stream_whose_columns_changed_places_is_refused() {
+        // Two columns of one type: the writer below this check would accept
+        // either order.
+        let col = |id, name| {
+            NestedField::optional(id, name, Type::Primitive(PrimitiveType::String)).into()
+        };
+        let schema = |fields| Schema::builder().with_fields(fields).build().unwrap();
+        let write = schema(vec![col(1, "b"), col(2, "c")]);
+        let stream = |s: &Schema| iceberg::arrow::schema_to_arrow_schema(s).unwrap();
+
+        assert_eq!(compare_columns(&write, &stream(&write)), Ok(()));
+        // Same names, same types, and the other column's values.
+        let swapped = schema(vec![col(2, "b"), col(1, "c")]);
+        assert!(compare_columns(&write, &stream(&swapped)).is_err());
+        // A plan that lost the ids proves nothing.
+        let bare = datafusion::arrow::datatypes::Schema::new(
+            stream(&write)
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_metadata(HashMap::new()))
+                .collect::<Vec<_>>(),
+        );
+        assert!(compare_columns(&write, &bare).is_err());
     }
 }

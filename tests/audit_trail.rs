@@ -6,7 +6,7 @@
 //! field by field.
 
 use bergman::obs::{AuditObserver, AuditRecord, JsonlSink, MaintenanceObserver, OperationContext};
-use bergman::plan::{OperationKind, OperationResult};
+use bergman::plan::{Changes, OperationKind, OperationResult};
 use bergman::policy::TableRef;
 
 fn read_records(path: &std::path::Path) -> Vec<AuditRecord> {
@@ -37,6 +37,7 @@ async fn a_record_names_the_rule_and_the_reason_that_produced_it() {
             ctx,
             &OperationResult::Succeeded {
                 detail: "58 snapshots expired".into(),
+                changes: Default::default(),
             },
             std::time::Duration::from_secs(47),
         )
@@ -103,6 +104,7 @@ async fn every_outcome_is_recorded_not_only_the_successes() {
     let outcomes = [
         OperationResult::Succeeded {
             detail: "ok".into(),
+            changes: Default::default(),
         },
         OperationResult::NoOp {
             detail: "nothing to do".into(),
@@ -137,4 +139,49 @@ async fn every_outcome_is_recorded_not_only_the_successes() {
     let records = read_records(&path);
     assert_eq!(records.len(), outcomes.len());
     assert!(records.iter().all(|r| r.matched_rule == "prod.**"));
+}
+
+#[tokio::test]
+async fn a_record_carries_the_figures_the_report_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let observer = AuditObserver::new(JsonlSink::open(&path).unwrap());
+    let table = TableRef::new("prod", ["db"], "t");
+    let changes = Changes {
+        data_files_read: Some(12),
+        data_bytes_read: Some(4096),
+        data_files_written: Some(1),
+        data_bytes_written: Some(3000),
+        ..Default::default()
+    };
+
+    observer
+        .operation_finished(
+            OperationContext {
+                run_id: "run-7",
+                table: &table,
+                kind: OperationKind::Compact,
+                matched_rule: "prod.**",
+                reason: "small files",
+            },
+            &OperationResult::Succeeded {
+                detail: "12 files -> 1".into(),
+                changes,
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+    // A figure the operation does not have is left out, not written as zero.
+    assert_eq!(
+        record["result"]["changes"],
+        serde_json::json!({
+            "data_files_read": 12,
+            "data_bytes_read": 4096,
+            "data_files_written": 1,
+            "data_bytes_written": 3000,
+        })
+    );
 }

@@ -109,6 +109,15 @@ forever and looks fine.
   that owns its file; data loss for a v3 deletion vector, which is a blob at an
   offset inside a Puffin container that may hold many others. Removing one dead
   vector by path takes its live siblings.
+- **A rewrite reads under the schema it writes.** A schema change makes no
+  snapshot, so a scan still plans under the older schema, and the Parquet writer
+  pairs columns by position and type. Two columns of one type then swap values
+  and no count notices. `plan_all` puts every task under the current schema,
+  `writer::check_columns` compares field ids before a row is written, and
+  `health::schema_hazard` names the changes upstream's reader still gets wrong.
+- **A column bound may be loose and never narrow.** Readers prune on it, so a
+  bound that excludes a value hides its row. Statistics are written untruncated
+  and `compact::manifest_entry` shortens them, rounding an upper bound up.
 - **A v3 rewrite writes row lineage physically.** A moved row keeps its
   `_row_id` and `_last_updated_sequence_number` as columns in the new file, and
   the new entries leave `first_row_id` null. Left to inheritance, the new file's
@@ -141,7 +150,8 @@ Currently refused: **encrypted tables** (manifests and manifest lists are
 encrypted and unreadable — though snapshot expiration still runs, because it
 needs no manifest; decrypting needs a key-management client, and choosing one is
 a key-custody decision that has not been made), **anything but Parquet**,
-**cross-spec rewrites**, and **any branch but `main`**. Format v3 is maintained,
+**cross-spec rewrites**, **a schema history upstream misreads** (compaction
+only), and **any branch but `main`**. Format v3 is maintained,
 and its one refusal is precise rather than blanket: the snapshot producer
 refuses, by name, an added data file in a v3 rewrite that lacks the `_row_id`
 and `_last_updated_sequence_number` columns, so a library caller cannot commit a
