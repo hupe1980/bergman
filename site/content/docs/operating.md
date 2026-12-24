@@ -426,7 +426,7 @@ sum by (namespace) (increase(bergman_operations_total{outcome="conflicted"}[6h])
 
 ### Grafana dashboard {#grafana}
 
-[`packaging/grafana/bergman.json`](https://github.com/hupe1980/bergman/blob/main/packaging/grafana/bergman.json)
+[`packaging/grafana/bergman.json`](https://github.com/hupe1980/bergman/tree/main/packaging)
 shows what needs attention, operations by outcome, duration, the data rewritten,
 and what each namespace got back. Import it under **Dashboards → New → Import**
 and pick your Prometheus data source.

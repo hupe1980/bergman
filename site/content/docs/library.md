@@ -57,7 +57,7 @@ let report = bergman.run(&plan).await?;
 Any subset is safe; per-table order is preserved.
 
 `why(&table)` says why each operation is or is not planned for one table, with
-the measurements as data ([`TableWhy`](https://docs.rs/bergman/latest/bergman/plan/struct.TableWhy.html)).
+the measurements as data ([`TableWhy`](https://docs.rs/bergman/latest/bergman/plan/index.html)).
 `plan_rewriting_all(pattern)` plans a [rewrite of every file](@/docs/compaction.md#rewrite-all).
 
 What a run did is in the report as numbers, per operation and in total:
