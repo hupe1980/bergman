@@ -16,23 +16,26 @@ mod trigger;
 
 pub use event_stream::{EventStream, Events, channel};
 pub use status::{CycleRecord, DaemonStatus, NextCycle, RunningCycle, StatusBoard, TableStatus};
-pub use trigger::{Trigger, TriggerSet};
+pub use trigger::{Timetable, Trigger};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Result;
+use crate::policy::{Cadence, Policy, TableRef};
 use crate::{Bergman, RunReport};
 
 /// How a daemon decides when to work.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    /// The default cadence, for tables whose rule sets no `schedule`.
+    /// How often to evaluate tables for which neither their rule nor
+    /// `[defaults]` sets a `schedule`.
     pub interval: Duration,
 
     /// Stop after this many cycles.
     ///
-    /// For tests and for `--once`; `None` runs until told to stop.
+    /// `None` runs until told to stop.
     pub max_cycles: Option<u64>,
 }
 
@@ -64,18 +67,18 @@ pub struct Cycle {
 pub struct Daemon {
     bergman: Arc<Bergman>,
     config: DaemonConfig,
-    triggers: TriggerSet,
     status: StatusBoard,
 }
 
 impl Daemon {
     /// Build a daemon around a configured engine.
     pub fn new(bergman: Arc<Bergman>, config: DaemonConfig) -> Result<Self> {
-        let triggers = TriggerSet::from_policy(bergman.policy())?;
+        // Built again when the loop starts; here so an unusable schedule fails
+        // construction rather than the first wake-up.
+        Timetable::new(bergman.policy(), config.interval, chrono::Utc::now())?;
         Ok(Self {
             bergman,
             config,
-            triggers,
             status: StatusBoard::new(),
         })
     }
@@ -86,21 +89,6 @@ impl Daemon {
     /// `/status` before calling [`Daemon::run`].
     pub fn status(&self) -> StatusBoard {
         self.status.clone()
-    }
-
-    /// The next moment any trigger fires, and which one.
-    ///
-    /// `interval_due` is when the daemon's own interval next comes round — an
-    /// absolute moment the caller carries across wake-ups rather than a fresh
-    /// `now + interval`. See [`TriggerSet::next_after`] for why that difference
-    /// is the difference between a periodic sweep that happens and one that
-    /// never does.
-    pub fn next_wakeup(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
-        interval_due: chrono::DateTime<chrono::Utc>,
-    ) -> (Duration, Trigger) {
-        self.triggers.next_after(now, interval_due)
     }
 
     /// Run cycles until `shutdown` resolves, or the cycle limit is reached.
@@ -132,56 +120,38 @@ impl Daemon {
         F: FnMut(Cycle),
     {
         let mut completed = 0u64;
-        let shutdown = std::pin::pin!(shutdown);
-        let mut shutdown = shutdown;
-
-        // The interval's deadline is *absolute* and survives every wake-up that
-        // is not the interval itself. A relative one would restart on each
-        // commit notification, and a table written to more often than the
-        // interval would then keep the periodic sweep from ever running — so
-        // the tables that stopped being written would never have their
-        // snapshots expired and no orphan scan would ever happen. Events are an
-        // addition to the cadence, never a replacement for it.
-        let mut interval_due = chrono::Utc::now()
-            + chrono::Duration::from_std(self.config.interval).unwrap_or(chrono::Duration::MAX);
+        let mut shutdown = std::pin::pin!(shutdown);
+        let policy = self.bergman.policy();
+        let mut timetable = Timetable::new(policy, self.config.interval, chrono::Utc::now())?;
 
         loop {
             if self.config.max_cycles.is_some_and(|max| completed >= max) {
                 return Ok(completed);
             }
 
-            let now = chrono::Utc::now();
-            let (delay, trigger) = self.next_wakeup(now, interval_due);
-
             // Sleeping to the window's edge rather than waking every interval
             // to find it shut. A daemon that logged "outside the window" sixty
-            // times a night is a daemon whose logs nobody reads.
-            let delay = match self.bergman.policy().window() {
-                Some(window) => {
-                    let wake = now + chrono::Duration::from_std(delay).unwrap_or_default();
-                    let opens = crate::policy::next_open(window, wake);
-                    (opens - now).to_std().unwrap_or(delay).max(delay)
-                }
-                None => delay,
-            };
-            self.status.next_due(
-                chrono::Duration::from_std(delay)
-                    .ok()
-                    .and_then(|d| now.checked_add_signed(d))
-                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC),
-                &trigger,
-            );
+            // times a night is a daemon whose logs nobody reads. Whatever comes
+            // due while it is shut runs together when it opens.
+            let now = chrono::Utc::now();
+            let wake = timetable.next_due().max(now);
+            let wake = policy
+                .window()
+                .map_or(wake, |window| crate::policy::next_open(window, wake));
+            self.status
+                .next_due(wake, &Trigger::Timer(timetable.due_by(wake)));
 
-            // What woke us decides what the cycle covers: a timer plans the
-            // whole catalog, an event plans only what changed.
-            let scope = tokio::select! {
+            let (scope, trigger) = tokio::select! {
                 // Biased so that a shutdown that arrives while a timer is also
                 // ready wins. Otherwise a daemon on a short interval could take
                 // several cycles to notice it was asked to stop.
                 biased;
                 () = &mut shutdown => return Ok(completed),
                 batch = next_batch(&mut events) => match batch {
-                    Some(tables) => Scope::Tables(tables),
+                    Some(tables) => {
+                        let trigger = Trigger::Event { tables: tables.len() };
+                        (Scope::Tables(tables), trigger)
+                    }
                     // Every sender is gone. The daemon keeps its cadence rather
                     // than exiting: losing the event source is a reason to fall
                     // back to polling, not to stop maintaining anything.
@@ -190,38 +160,14 @@ impl Daemon {
                         continue;
                     }
                 },
-                () = tokio::time::sleep(delay) => {
-                    // A timer fired. Only the daemon's own interval moves its
-                    // deadline: a rule's cron schedule has an absolute next
-                    // occurrence of its own, and advancing the interval because
-                    // a schedule fired would stretch the sweep every time a
-                    // frequent rule ran.
-                    if trigger == Trigger::Interval {
-                        interval_due = chrono::Utc::now()
-                            + chrono::Duration::from_std(self.config.interval)
-                                .unwrap_or(chrono::Duration::MAX);
+                () = tokio::time::sleep((wake - now).to_std().unwrap_or_default()) => {
+                    let due = timetable.take_due(chrono::Utc::now());
+                    if due.is_empty() {
+                        // The timer and the wall clock disagree by a moment.
+                        continue;
                     }
-                    Scope::Everything
+                    (Scope::Due(due.clone()), Trigger::Timer(due))
                 }
-            };
-
-            // A rule's schedule scopes the cycle to that rule's tables. A rule
-            // asking to be evaluated every five minutes should cost five-minute
-            // evaluation of *its* tables, not of every table the deployment
-            // holds — otherwise one aggressive schedule sets the cadence for
-            // the whole catalog.
-            let scope = match (&scope, &trigger) {
-                (Scope::Everything, Trigger::Schedule { pattern }) => {
-                    Scope::Matching(pattern.clone())
-                }
-                _ => scope,
-            };
-
-            let trigger = match &scope {
-                Scope::Everything | Scope::Matching(_) => trigger,
-                Scope::Tables(tables) => Trigger::Event {
-                    tables: tables.len(),
-                },
             };
 
             completed += 1;
@@ -230,7 +176,7 @@ impl Daemon {
             self.status.finished(
                 completed,
                 &trigger,
-                &scope,
+                |table| scope.covers(table, policy),
                 outcome.as_ref().map_err(ToString::to_string),
             );
             on_cycle(Cycle {
@@ -244,8 +190,7 @@ impl Daemon {
     /// Plan and run once, over whatever the trigger scoped it to.
     async fn cycle(&self, scope: &Scope) -> Result<RunReport> {
         let plan = match scope {
-            Scope::Everything => self.bergman.plan().await?,
-            Scope::Matching(pattern) => self.bergman.plan_matching(pattern).await?,
+            Scope::Due(due) => self.bergman.plan_due(due.clone()).await?,
             Scope::Tables(tables) => self.bergman.plan_tables(tables).await?,
         };
         self.bergman.run(&plan).await
@@ -254,20 +199,26 @@ impl Daemon {
 
 /// What a cycle covers.
 enum Scope {
-    /// Every table the catalogs hold. What the daemon's own interval means.
-    Everything,
-    /// Only the tables one rule's pattern matches. What a rule's `schedule`
-    /// means.
-    Matching(String),
+    /// The tables evaluated at these cadences. What a timer means.
+    Due(BTreeSet<Cadence>),
     /// Only these. What an event means.
-    Tables(Vec<crate::policy::TableRef>),
+    Tables(Vec<TableRef>),
+}
+
+impl Scope {
+    fn covers(&self, table: &TableRef, policy: &Policy) -> bool {
+        match self {
+            Self::Due(due) => policy.cadence(table).is_some_and(|c| due.contains(&c)),
+            Self::Tables(tables) => tables.contains(table),
+        }
+    }
 }
 
 /// Await the next batch, or never, when there is no event source.
 ///
 /// `select!` needs a branch that can be polled either way; a `pending()` future
 /// is how the arm exists without firing.
-async fn next_batch(events: &mut Option<EventStream>) -> Option<Vec<crate::policy::TableRef>> {
+async fn next_batch(events: &mut Option<EventStream>) -> Option<Vec<TableRef>> {
     match events {
         Some(stream) => stream.next_batch().await,
         None => std::future::pending().await,

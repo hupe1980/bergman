@@ -1,64 +1,54 @@
 //! Orphan-file removal.
 //!
-//! This is the one operation that can destroy a healthy table, so it is the one
-//! with the most machinery between a candidate and a deletion. Eight
-//! independent checks stand in the way, and each exists because of a way this
-//! goes wrong:
+//! The one operation that can destroy a healthy table. Ten independent checks
+//! stand between a candidate and a deletion:
 //!
 //! 1. **Dry run by default.** Deleting requires an explicit `mode = "delete"`.
 //! 2. **A grace period with a floor.** Writers stage files *before* the commit
-//!    that references them; a young unreferenced file is more likely a live
-//!    write than garbage. [`MIN_ORPHAN_AGE`] cannot be configured away, and is
+//!    that references them. [`MIN_ORPHAN_AGE`] cannot be configured away, and is
 //!    checked here as well as at parse time.
-//! 3. **Unknown age means young.** A store that will not say how old a file is
-//!    cannot be used to argue that it is old enough to delete.
+//! 3. **Unknown age means young.**
 //! 4. **Segment-wise containment.** Nothing outside the table's own location is
-//!    ever a candidate, so `…/events` maintenance cannot reach
-//!    `…/events_archive`.
-//! 5. **No scanning a location another table lives inside.** A table at
-//!    `…/db` whose sibling sits at `…/db/events` would see every one of that
-//!    table's live files as garbage: they are unreachable from *its* metadata,
-//!    because they belong to somebody else. Containment (check 4) cannot catch
-//!    this — the files genuinely are inside the location. This is checked two
-//!    ways, and the second is the one that matters; see [`nested_table_root`].
+//!    a candidate: `…/events` cannot reach `…/events_archive`.
+//! 5. **No scanning a location another table lives inside.** That table's live
+//!    files are unreachable from *this* metadata, and containment cannot catch
+//!    it. Checked two ways; see [`nested_table_root`].
 //! 6. **Re-verification before deleting.** Metadata is reloaded after listing,
-//!    and anything that became reachable in between is dropped from the kill
-//!    list. A commit lands between a scan and a delete far more often than
-//!    intuition suggests.
-//! 7. **A ceiling on the blast radius.** However wrong everything above turns
-//!    out to be, one scan deletes at most `limits.max_deletes_per_run` files and
-//!    says so — the same ceiling, through the same deleter, that expiration's
-//!    cleanup uses (see [`crate::ops::delete`]).
-//! 8. **The listing and the metadata must agree that at least one file exists.**
-//!    A reachable set full of files and a listing full of objects that do not
-//!    intersect at all means one of the two is describing a different world, and
-//!    every live file then looks exactly like garbage. This is the check that
-//!    stands between a mis-set location property — or a bucket alias, or a
-//!    scoped credential — and an emptied warehouse.
+//!    and anything that became reachable in between is spared.
+//! 7. **A ceiling on the blast radius**, `limits.max_deletes_per_run`, shared
+//!    with expiration's cleanup (see [`crate::ops::delete`]).
+//! 8. **The listing and the metadata must share at least one file.** If they do
+//!    not intersect, a mis-set location, a bucket alias or a scoped credential
+//!    is making every live file look like garbage.
+//! 9. **Hidden paths are somebody else's.** A name starting with `_` or `.` is
+//!    how other tools mark what is not table data, `_delta_log` above all.
+//!    Iceberg's own action skips them too.
+//! 10. **No file is an orphan while the metadata names its key elsewhere.** One
+//!     bucket reached under two names makes a live file look unreferenced; when
+//!     part of the table is recorded under each, check 8 sees an overlap and
+//!     passes it.
 //!
-//! A ninth stands slightly apart, because it guards the *input* rather than a
-//! candidate: a reachable set that came back **empty** for a table that has a
-//! current snapshot is a metadata read that went wrong, not a table containing
-//! nothing but garbage. Errors during that computation abort it outright for the
-//! same reason — a partial reachable set is indistinguishable from a complete
-//! one.
+//! A table with `gc.enabled = false` is refused before any of them. So is a
+//! table with a current snapshot whose reachable set came back **empty**: that is
+//! a metadata read gone wrong, not a table of nothing but garbage.
 
 use futures::StreamExt;
 
 use crate::error::{Error, Result};
 use crate::ops::OpEnv;
 use crate::ops::delete::{Doomed, announce_and_delete, withhold_beyond};
-use crate::ops::reachability::{self, ReachableSet};
+use crate::ops::reachability::{self, ReachableSet, object_key};
 use crate::ops::store::ObjectStore;
 use crate::plan::{Changes, OperationResult};
 use crate::policy::{EffectiveOrphans, MIN_ORPHAN_AGE, OrphanMode};
 use crate::util::human_bytes;
 
-/// The suffix every Iceberg table metadata document carries.
+/// The suffixes an Iceberg table metadata document carries. The second is how
+/// older Java releases named a compressed one.
 ///
 /// Finding one below the table's own `metadata/` directory is what proves
 /// another table lives inside this location; see [`nested_table_root`].
-const METADATA_SUFFIX: &str = ".metadata.json";
+const METADATA_SUFFIXES: [&str; 2] = [".metadata.json", ".metadata.json.gz"];
 
 /// What the scan found and did.
 #[derive(Debug, Clone, Default)]
@@ -112,6 +102,8 @@ pub async fn run(
         ));
     }
 
+    env.require_gc("remove-orphans", table)?;
+
     // The reachable set is built by walking every manifest, and it is the
     // input to deletion. A table whose manifests cannot be read has no
     // reachable set, so nothing here may proceed — refused by name rather than
@@ -139,6 +131,9 @@ pub async fn run(
         ));
     }
 
+    let own_names = underscored_partitions(table.metadata());
+    let own_metadata = crate::commit::metadata_dir(table.metadata());
+    let elsewhere = reachable.keys_outside(&location);
     let cutoff = now - chrono::Duration::from_std(min_age).unwrap_or(chrono::Duration::MAX);
 
     // The listing is consumed as a stream and reduced to candidates as it
@@ -159,6 +154,10 @@ pub async fn run(
         let object = object?;
         scanned += 1;
 
+        if reachable.contains(&object.path) {
+            observed_reachable += 1;
+            continue;
+        }
         // Check 5, second half, and the one that does not depend on Bergman
         // having examined anything: another table's own metadata document,
         // found under this location.
@@ -168,15 +167,11 @@ pub async fn run(
         // refuse — and continuing would pay for a full recursive listing of a
         // location nothing will be deleted from, which on a large table is real
         // money for a decision already made.
-        if let Some(root) = nested_table_root(&location, &object.path) {
+        if let Some(root) = nested_table_root(&location, &own_metadata, &object.path) {
             foreign_root = Some(root);
             break;
         }
 
-        if reachable.contains(&object.path) {
-            observed_reachable += 1;
-            continue;
-        }
         // Check 4. The listing is already scoped to the location, but a store
         // that returns something outside it must not be trusted to have done so
         // by accident.
@@ -187,6 +182,23 @@ pub async fn run(
                 "listing returned a path outside the table location; ignoring"
             );
             continue;
+        }
+        // Check 9.
+        if is_hidden(&location, &object.path, &own_names) {
+            continue;
+        }
+        // Check 10.
+        if elsewhere.contains(object_key(&reachability::normalize(&object.path))) {
+            return Err(Error::refused(
+                "remove-orphans",
+                table_ref,
+                format!(
+                    "{} is recorded in the table's metadata under another bucket or \
+                     scheme; if the two name one object it is live, and Bergman cannot \
+                     tell. Refusing the whole scan",
+                    object.path
+                ),
+            ));
         }
         // Check 3.
         let Some(modified) = object.last_modified else {
@@ -271,6 +283,7 @@ pub async fn run(
     // Check 6. Listing a large table takes long enough for a writer to commit,
     // and any file that commit referenced is now live.
     let fresh = env.loader.reload(env.ident).await?;
+    env.require_gc("remove-orphans", &fresh)?;
     let reachable_now = reachability::compute(&fresh, env.io_concurrency).await?;
 
     let (mut doomed, reprieved) = reverify(candidates, &reachable_now);
@@ -303,7 +316,7 @@ pub async fn run(
         });
     }
 
-    let deletion = announce_and_delete(store, observer, ctx, &doomed, env.io_concurrency).await;
+    let deletion = announce_and_delete(store, observer, ctx, &doomed, env.io_concurrency).await?;
     outcome.deleted = deletion.deleted;
     outcome.failed = deletion.failed;
 
@@ -377,10 +390,10 @@ fn nested_sibling<'a>(location: &str, siblings: &'a [String]) -> Option<&'a Stri
 
 /// The root of a foreign table, if this listed path betrays one.
 ///
-/// An Iceberg table's identity is a `metadata/…​.metadata.json` document at its
-/// root. This table's own live at `<location>/metadata/…`; a document at
-/// `<location>/<anything>/metadata/…` therefore belongs to a *different* table
-/// whose root is `<location>/<anything>`.
+/// An Iceberg table is a `….metadata.json` document. This table keeps its own in
+/// `<location>/metadata` or wherever `write.metadata.path` says (`own_dir`); one
+/// found anywhere else below the location belongs to a *different* table, which
+/// may keep its metadata in a directory of any name.
 ///
 /// This is the half of check 5 that does not depend on Bergman having examined
 /// the other table — which matters because the nested table most likely to be
@@ -390,25 +403,51 @@ fn nested_sibling<'a>(location: &str, siblings: &'a [String]) -> Option<&'a Stri
 ///
 /// Deliberately not a heuristic about directory names. A table's *data* may sit
 /// anywhere under its location, including in a directory called `metadata`; the
-/// signal is the metadata document's own suffix, which nothing but a table root
-/// produces.
-pub fn nested_table_root(location: &str, path: &str) -> Option<String> {
-    if !path.ends_with(METADATA_SUFFIX) {
+/// signal is the document's own suffix, which nothing but a table root produces.
+pub fn nested_table_root(location: &str, own_dir: &str, path: &str) -> Option<String> {
+    if !METADATA_SUFFIXES
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+    {
         return None;
     }
 
     let location = reachability::normalize(location);
     let path = reachability::normalize(path);
-    let rest = path.strip_prefix(&location)?.strip_prefix('/')?;
-
-    // This table's own metadata is at depth zero: `metadata/x.metadata.json`
-    // has nothing before the directory.
-    let (root, _) = rest.split_once("/metadata/")?;
-    if root.is_empty() {
+    let (dir, _) = path.rsplit_once('/')?;
+    if !reachability::is_inside(&location, &path)
+        || dir == location
+        || dir == format!("{location}/metadata")
+        || dir == reachability::normalize(own_dir)
+    {
         return None;
     }
+    Some(dir.strip_suffix("/metadata").unwrap_or(dir).to_string())
+}
 
-    Some(format!("{location}/{root}"))
+/// The `name=` directory prefixes this table's own partitions may use although
+/// they look hidden: a partition field may itself be called `_day`.
+fn underscored_partitions(metadata: &iceberg::spec::TableMetadata) -> Vec<String> {
+    metadata
+        .partition_specs_iter()
+        .flat_map(|spec| spec.fields())
+        .filter(|field| field.name.starts_with(['_', '.']))
+        .map(|field| format!("{}=", field.name))
+        .collect()
+}
+
+/// Whether any segment of `path` below `location` is hidden.
+fn is_hidden(location: &str, path: &str, own_names: &[String]) -> bool {
+    let (location, path) = (
+        reachability::normalize(location),
+        reachability::normalize(path),
+    );
+    let Some(rest) = path.strip_prefix(&location) else {
+        return false;
+    };
+    rest.split('/').any(|segment| {
+        segment.starts_with(['_', '.']) && !own_names.iter().any(|name| segment.starts_with(name))
+    })
 }
 
 /// Drop candidates that have become reachable since the scan.
@@ -530,6 +569,7 @@ mod tests {
         assert_eq!(
             nested_table_root(
                 "s3://b/wh/db",
+                "s3://b/wh/db/metadata",
                 "s3://b/wh/db/events/metadata/00003-abc.metadata.json"
             ),
             Some("s3://b/wh/db/events".to_string())
@@ -539,6 +579,7 @@ mod tests {
         assert_eq!(
             nested_table_root(
                 "s3://b/wh",
+                "s3://b/wh/metadata",
                 "s3://b/wh/db/events/metadata/00003-abc.metadata.json"
             ),
             Some("s3://b/wh/db/events".to_string())
@@ -553,9 +594,26 @@ mod tests {
         assert_eq!(
             nested_table_root(
                 "s3://b/wh/db/events",
+                "s3://b/wh/db/events/metadata",
                 "s3://b/wh/db/events/metadata/00003-abc.metadata.json"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn a_metadata_directory_of_another_name_still_belongs_to_somebody() {
+        // `write.metadata.path` lets a table keep its metadata anywhere, so the
+        // directory's name says nothing about whose it is.
+        let doc = "s3://b/wh/db/meta/events/00003-abc.metadata.json";
+        assert_eq!(
+            nested_table_root("s3://b/wh/db", "s3://b/wh/db/meta/events", doc),
+            None,
+            "this table's own"
+        );
+        assert_eq!(
+            nested_table_root("s3://b/wh/db", "s3://b/wh/db/metadata", doc),
+            Some("s3://b/wh/db/meta/events".to_string())
         );
     }
 
@@ -571,7 +629,7 @@ mod tests {
             "s3://b/wh/db/events/nested/metadata/part.parquet",
         ] {
             assert_eq!(
-                nested_table_root("s3://b/wh/db/events", path),
+                nested_table_root("s3://b/wh/db/events", "s3://b/wh/db/events/metadata", path),
                 None,
                 "{path} is not a table root"
             );
@@ -583,6 +641,7 @@ mod tests {
         assert_eq!(
             nested_table_root(
                 "s3a://b/wh/db",
+                "s3a://b/wh/db/metadata",
                 "s3://b/wh/db//events/metadata/00003-abc.metadata.json"
             ),
             Some("s3://b/wh/db/events".to_string())

@@ -1,28 +1,21 @@
 //! Policy: what maintenance a table should get, and where each value came from.
 //!
-//! A policy declares *intent*. It does not declare a schedule of rewrites — the
-//! health analyzer decides whether anything actually runs (see [`crate::health`]),
-//! so a healthy table costs one metadata read and no data I/O.
+//! A policy declares *intent*; [`crate::health`] decides whether anything runs.
 //!
 //! # Layering
 //!
-//! Every setting resolves through four layers, most specific first:
+//! Every setting resolves through five layers, most specific first:
 //!
 //! 1. the matching **rule**
 //! 2. the config's **`[defaults]`**
-//! 3. the **table's own Iceberg properties** (`write.target-file-size-bytes`,
-//!    `history.expire.max-snapshot-age-ms`, …)
-//! 4. the **Iceberg specification default**
-//!
-//! Layer 3 is the one that makes this more than a config file. A table already
-//! carries the operator's intent in its properties, and every other Iceberg
-//! tool reads them; a maintenance engine that ignored them would be a second,
-//! competing source of truth. So absent an explicit policy value, the table
-//! governs.
+//! 3. the **catalog's own policy**, when the catalog is a policy source
+//!    ([`catalog`])
+//! 4. the **table's own metadata**: its Iceberg properties
+//!    (`write.target-file-size-bytes`, …) and its `sort-order`
+//! 5. the **Iceberg specification default**, or Bergman's own
 //!
 //! Resolution records *which* layer answered ([`Provenance`]), which is what
-//! `bergman policy explain` prints. A setting whose origin cannot be shown is a
-//! setting nobody can debug.
+//! `bergman policy explain` prints.
 
 pub mod catalog;
 mod matcher;
@@ -156,53 +149,30 @@ pub struct Limits {
 
     /// Give up on one operation after this long.
     ///
-    /// Bounds unbounded *waiting*, not slow work. A commit has its own request
-    /// timeout; a data read does not, so an object store that accepts a
-    /// connection and never answers leaves a rewrite waiting forever — and with
-    /// table concurrency bounded, a few of those stop the daemon maintaining
-    /// anything.
+    /// Bounds *waiting*, not slow work: a data read has no timeout of its own, so
+    /// an object store that accepts a connection and never answers would hold a
+    /// rewrite forever. Cancelling is safe — a killed rewrite leaves only files
+    /// nothing references.
     ///
-    /// Cancelling is safe: maintenance is crash-only, so a rewrite killed
-    /// part-way leaves files nothing references, and a commit is one atomic
-    /// request.
-    ///
-    /// **Absent by default** — the right value depends on the largest group a
-    /// deployment rewrites, and a one-shot `bergman run` already has a deadline
-    /// from cron or its orchestrator. This is for the daemon, which has none.
+    /// **Absent by default**: the right value depends on the largest group a
+    /// deployment rewrites.
     #[serde(default, with = "humantime_serde::option")]
     pub operation_timeout: Option<Duration>,
 
     /// How many object-store requests one operation keeps in flight.
     ///
-    /// Bounds the two things that are latency-bound rather than CPU-bound:
-    /// reading a table's manifests, and deleting files. Both are dominated by
-    /// per-request round trips against object storage, so the useful number is
-    /// far above the core count and has nothing to do with it.
-    ///
-    /// It is a **parameter rather than a constant** because an embedder sharing
-    /// one HTTP connection pool with the rest of a service has to be able to
-    /// say how much of it maintenance may take — which the library contract
-    /// promises and four hard-coded constants quietly broke.
-    ///
-    /// The ceiling is honest: the manifest walk is two flat phases, not a
-    /// nested fan-out, so this is the number of outstanding requests and not a
-    /// factor in one.
+    /// Bounds reading a table's manifests and deleting files. Both are dominated
+    /// by round trips, so the useful number is far above the core count. Lower it
+    /// when Bergman shares a service's HTTP connection pool.
     #[serde(default = "Limits::default_io_concurrency")]
     pub io_concurrency: usize,
 
-    /// How many CPU threads one file group's rewrite may use.
+    /// How many CPU threads one file group's rewrite may use: the
+    /// `target_partitions` of its `DataFusion` plan.
     ///
-    /// The rewrite is a `DataFusion` plan — an equality-delete anti-join and,
-    /// where the table is sorted, a global sort — and this is its
-    /// `target_partitions`. **Absent means the machine's available
-    /// parallelism**, which is the right default and was not the original one:
-    /// the executor ran on a single partition, so a group's whole data plane
-    /// was serial however many cores the host had.
-    ///
-    /// Raising it does not raise the memory ceiling. The spill pool is
-    /// per-session and shared across partitions, so more threads means more
-    /// spilling under pressure rather than more resident bytes — which is why
-    /// this and `compaction.max_sort_memory` are independent knobs.
+    /// **Absent means the machine's available parallelism.** It does not raise the
+    /// memory ceiling: the spill pool is shared across threads, so more threads
+    /// means more spilling under pressure.
     ///
     /// Set it to 1 in a container pinned to one core, or where maintenance must
     /// stay out of a co-tenant's way.
@@ -339,21 +309,12 @@ const GLOB_CHARS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
 
 /// Which earlier rule, if any, already matches everything `pattern` would.
 ///
-/// Deliberately **sound rather than complete**: it reports only the two cases
-/// that can be decided by inspection, and stays quiet everywhere else. Deciding
-/// glob subsumption in general needs a real algorithm, and the half-measures are
-/// worse than nothing — `prod.a.*c*` "matching" the pattern text `prod.a.[abc]`
-/// proves nothing about the tables the two select, and an error that is
-/// sometimes wrong is an error operators learn to route around.
+/// **Sound rather than complete**: an error that is sometimes wrong is one
+/// operators learn to route around, so only two decidable cases are reported:
 ///
-/// The two decidable cases cover the mistake people actually make: a catch-all
-/// written first, and the same pattern written twice.
-///
-/// 1. **The same pattern twice.** The second can never be reached.
-/// 2. **A literal prefix followed by `**`.** `prod.**` matches every table whose
-///    rendered path starts with `prod/`, so any later pattern beginning
-///    `prod.` selects a subset of it. The prefix must contain no glob character,
-///    or it says nothing about which paths it covers.
+/// 1. **The same pattern twice.**
+/// 2. **A literal prefix followed by `**`.** `prod.**` selects a superset of any
+///    later pattern beginning `prod.`. The prefix must contain no glob character.
 fn shadowed_by<'a>(earlier: &'a [CompiledRule], pattern: &str) -> Option<&'a str> {
     earlier
         .iter()
@@ -399,6 +360,24 @@ pub enum Decision {
     },
     /// A rule matched. The table is maintained under these settings.
     Maintain(Box<EffectivePolicy>),
+}
+
+/// How often a daemon evaluates a table.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cadence {
+    /// The daemon's own `--interval`.
+    Interval,
+    /// This cron expression.
+    Cron(String),
+}
+
+impl std::fmt::Display for Cadence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Interval => f.write_str("interval"),
+            Self::Cron(expression) => write!(f, "schedule \"{expression}\""),
+        }
+    }
 }
 
 impl Policy {
@@ -503,17 +482,37 @@ impl Policy {
         )))
     }
 
-    /// The cron expressions rules declare, with the pattern that declared each.
+    /// How often a daemon evaluates one table, or `None` when it is not
+    /// maintained.
     ///
-    /// A rule's `schedule` governs when its tables are *evaluated*; whether
-    /// anything executes is the health analyzer's decision.
-    pub fn schedules(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.rules.iter().filter_map(|rule| {
-            rule.settings
-                .schedule
-                .as_deref()
-                .map(|schedule| (rule.pattern.as_str(), schedule))
-        })
+    /// The governing rule's `schedule`, then the one in `[defaults]`, then the
+    /// daemon's own interval. Exactly one of them, so a table with a nightly
+    /// schedule is not also swept hourly, and one a more specific rule governs
+    /// does not follow the catch-all's.
+    pub fn cadence(&self, table: &TableRef) -> Option<Cadence> {
+        match self.decide(table, &TableFacts::unknown()) {
+            Decision::Maintain(policy) => Some(
+                policy
+                    .schedule
+                    .map_or(Cadence::Interval, |s| Cadence::Cron(s.value)),
+            ),
+            Decision::Unmatched | Decision::Skip { .. } => None,
+        }
+    }
+
+    /// Every cadence some rule asks for.
+    pub fn cadences(&self) -> std::collections::BTreeSet<Cadence> {
+        self.rules
+            .iter()
+            .filter(|rule| !rule.skip)
+            .map(|rule| {
+                rule.settings
+                    .schedule
+                    .as_ref()
+                    .or(self.defaults.schedule.as_ref())
+                    .map_or(Cadence::Interval, |s| Cadence::Cron(s.clone()))
+            })
+            .collect()
     }
 
     /// The patterns this policy carries, in evaluation order.

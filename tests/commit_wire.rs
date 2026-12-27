@@ -135,7 +135,7 @@ use std::sync::{Arc, Mutex};
 use bergman::commit::{Credential, RestCommitter, TableCommitter, TokenSource, http_client};
 
 fn reqwest_client() -> reqwest::Client {
-    http_client().expect("a client builds")
+    http_client(&HashMap::new()).expect("a client builds")
 }
 use bergman::obs::OperationContext;
 use bergman::plan::OperationKind;
@@ -150,8 +150,12 @@ struct Received {
     body: String,
 }
 
-/// A catalog that answers `/v1/config` and accepts one commit, recording both.
-async fn fake_catalog() -> (String, Arc<Mutex<Vec<Received>>>) {
+/// A single-warehouse catalog that advertises no endpoint list, which is what
+/// most deployments are.
+const PLAIN: &str = r#"{"defaults":{},"overrides":{}}"#;
+
+/// A catalog that answers `/v1/config` with `config` and accepts one commit, recording both.
+async fn fake_catalog(config: &'static str) -> (String, Arc<Mutex<Vec<Received>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -217,11 +221,9 @@ async fn fake_catalog() -> (String, Arc<Mutex<Vec<Received>>>) {
                     body,
                 });
 
-                // `/v1/config` describes a single-warehouse catalog that
-                // advertises no endpoint list, which is what most deployments
-                // do; anything else is answered as an accepted commit.
+                // Anything but `/v1/config` is answered as an accepted commit.
                 let payload = if path.starts_with("/v1/config") {
-                    r#"{"defaults":{},"overrides":{}}"#
+                    config
                 } else {
                     "{}"
                 };
@@ -247,10 +249,10 @@ async fn a_commit_carries_the_run_id_a_governing_catalog_can_join_on() {
     // logs, and `run_id` is the one Bergman already writes into every audit
     // record — so it is the one that goes on the wire. A freshly-invented
     // request id would appear in exactly one of the two and join nothing.
-    let (uri, log) = fake_catalog().await;
+    let (uri, log) = fake_catalog(PLAIN).await;
 
     let tokens = Arc::new(TokenSource::new(Credential::None, reqwest_client()));
-    let committer = RestCommitter::connect(&uri, None, tokens)
+    let committer = RestCommitter::connect(&uri, None, &HashMap::new(), tokens)
         .await
         .expect("the fake catalog describes itself");
 
@@ -304,4 +306,56 @@ async fn a_commit_carries_the_run_id_a_governing_catalog_can_join_on() {
     assert_eq!(body["identifier"]["name"], "events");
     assert_eq!(body["requirements"][0]["type"], "assert-table-uuid");
     assert_eq!(body["updates"][0]["action"], "remove-snapshot-ref");
+}
+
+#[tokio::test]
+async fn configured_headers_and_prefix_reach_the_commit_the_way_they_reach_reads() {
+    // The read client merges `defaults` < configured < `overrides` and sends
+    // every `header.*`. A commit client that did not would read through a
+    // gateway and then be turned away by it, or commit to another warehouse.
+    let (uri, log) = fake_catalog(
+        r#"{"defaults":{"prefix":"default","header.x-tier":"default"},
+            "overrides":{"header.x-pinned":"server"}}"#,
+    )
+    .await;
+    let properties: HashMap<String, String> = [
+        ("prefix", "mine"),
+        ("header.x-api-key", "k-123"),
+        ("header.x-pinned", "client"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    let tokens = Arc::new(TokenSource::new(Credential::None, reqwest_client()));
+    let committer = RestCommitter::connect(&uri, None, &properties, tokens)
+        .await
+        .unwrap();
+    let table = TableRef::new("prod", ["db"], "t");
+    committer
+        .commit(
+            &iceberg::TableIdent::from_strs(["db", "t"]).unwrap(),
+            vec![],
+            vec![],
+            OperationContext {
+                run_id: "r",
+                table: &table,
+                kind: OperationKind::Compact,
+                matched_rule: "prod.**",
+                reason: "test",
+            },
+        )
+        .await
+        .unwrap();
+
+    let received = log.lock().unwrap().clone();
+    assert_eq!(
+        received[0].headers["x-api-key"], "k-123",
+        "on the handshake too"
+    );
+    let commit = &received[1];
+    assert_eq!(commit.path, "/v1/mine/namespaces/db/tables/t");
+    assert_eq!(commit.headers["x-api-key"], "k-123");
+    assert_eq!(commit.headers["x-tier"], "default");
+    assert_eq!(commit.headers["x-pinned"], "server");
 }

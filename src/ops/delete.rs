@@ -1,28 +1,17 @@
 //! One deleter, one safety model.
 //!
-//! Two operations remove files: snapshot expiration deletes what its commit
-//! made unreachable, and orphan removal deletes what no retained metadata ever
-//! referenced. They decide *what* to delete by completely different reasoning —
-//! that is the whole of §5.3 and §5.4 — but once a path is on a kill list the
-//! rules are identical, and they are here:
+//! Snapshot expiration and orphan removal decide *what* to delete by different
+//! reasoning. Once a path is on a kill list the rules are the same, and they are
+//! here:
 //!
-//! - **The blast radius is capped**, by `limits.max_deletes_per_run`. However
-//!   wrong the reasoning that produced the list turns out to be, one operation
-//!   removes at most that many and says loudly that it withheld the rest. What
-//!   is withheld is reclaimed by the next scan.
+//! - **The blast radius is capped** by `limits.max_deletes_per_run`. What is
+//!   withheld is reported, and reclaimed by the next scan.
 //! - **The list is announced before the first deletion**, so a crash halfway
-//!   through leaves a record of what was about to go. The ceiling is applied
-//!   *before* the announcement: a record naming files that were never going to
-//!   be touched is a misleading record.
-//! - **Deletion is concurrent but bounded**, by `limits.io_concurrency`. A
-//!   million objects one round trip at a time takes hours; ten thousand at once
-//!   is how a shared bucket starts throttling everybody.
+//!   leaves a record. The ceiling is applied first, so the record names only
+//!   files that were really going to be touched.
+//! - **Deletion is concurrent but bounded**, by `limits.io_concurrency`.
 //! - **One undeletable file does not stop the rest.** The metadata is already
-//!   correct before anything is deleted, so a failure leaves a leak rather than
-//!   a corruption.
-//!
-//! One module rather than two, because two would drift — and the half that
-//! drifted would be the half nobody was looking at.
+//!   correct, so a failure leaves a leak rather than a corruption.
 
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
@@ -96,20 +85,20 @@ pub fn withhold_beyond(doomed: &mut Vec<Doomed>, ceiling: usize) -> usize {
 ///
 /// The announcement is [`MaintenanceObserver::deleting_files`], which the audit
 /// sink writes and flushes before returning — so the record exists on disk
-/// before the first object is removed.
+/// before the first object is removed, and nothing is removed without one.
 pub async fn announce_and_delete(
     deleter: &dyn FileDeleter,
     observer: &dyn MaintenanceObserver,
     ctx: OperationContext<'_>,
     doomed: &[Doomed],
     concurrency: usize,
-) -> Deletion {
+) -> Result<Deletion> {
     if doomed.is_empty() {
-        return Deletion::default();
+        return Ok(Deletion::default());
     }
 
     let paths: Vec<String> = doomed.iter().map(|d| d.path.clone()).collect();
-    observer.deleting_files(ctx, &paths).await;
+    observer.deleting_files(ctx, &paths).await?;
 
     let results: Vec<Option<u64>> = stream::iter(doomed)
         .map(|Doomed { path, bytes }| async move {
@@ -131,12 +120,12 @@ pub async fn announce_and_delete(
         .await;
 
     let deleted = results.iter().flatten().count();
-    Deletion {
+    Ok(Deletion {
         deleted,
         deleted_bytes: results.iter().flatten().sum(),
         failed: results.len() - deleted,
         withheld: 0,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -150,6 +139,45 @@ mod tests {
                 bytes: None,
             })
             .collect()
+    }
+
+    #[derive(Debug)]
+    struct Unrecordable(bool);
+
+    #[async_trait::async_trait]
+    impl MaintenanceObserver for Unrecordable {
+        async fn deleting_files(&self, _: OperationContext<'_>, _: &[String]) -> Result<()> {
+            match self.0 {
+                true => Err(crate::Error::config("disk full")),
+                false => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deletion_that_cannot_be_recorded_does_not_happen() {
+        use crate::ops::store::InMemoryStore;
+
+        let table = crate::policy::TableRef::new("prod", ["db"], "t");
+        let ctx = OperationContext {
+            run_id: "run-1",
+            table: &table,
+            kind: crate::plan::OperationKind::RemoveOrphans,
+            matched_rule: "prod.**",
+            reason: "test",
+        };
+        let doomed = [Doomed {
+            path: "s3://b/t/data/a.parquet".into(),
+            bytes: None,
+        }];
+        // Control first: the same call with a sink that works deletes.
+        for (fails, left) in [(false, 0), (true, 1)] {
+            let store = InMemoryStore::new();
+            store.insert(&doomed[0].path, 1, None);
+            let outcome = announce_and_delete(&store, &Unrecordable(fails), ctx, &doomed, 1).await;
+            assert_eq!(outcome.is_err(), fails);
+            assert_eq!(store.paths().len(), left);
+        }
     }
 
     #[test]

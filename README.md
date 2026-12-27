@@ -111,13 +111,13 @@ its row range; deletion vectors are applied and retired by `(path, offset)`.
 
 🚫 **Refused by name, never guessed at** — in `bergman plan`, the run report and
 `bergman status`: encrypted tables (snapshot expiration still runs), anything but
-Parquet, cross-spec rewrites, a schema history upstream's reader gets wrong, and
-any branch but `main`.
+Parquet, cross-spec rewrites, a data file whose columns upstream's reader would
+get wrong, deleting from a table with `gc.enabled = false`, and any branch but
+`main`.
 [Status →](https://hupe1980.github.io/bergman/docs/status/)
 
-🧱 Bergman owns its commit layer because `iceberg::Transaction` cannot express a
-rewrite: it builds the commit from upstream's public writers and `POST`s it to
-the table endpoint, behind a `TableCommitter` trait.
+🧱 `iceberg::Transaction` cannot express a rewrite, so Bergman builds those commits
+from upstream's public writers and sends them to the catalog itself.
 [Architecture →](https://hupe1980.github.io/bergman/docs/architecture/)
 
 ---
@@ -141,8 +141,8 @@ the table endpoint, behind a `TableCommitter` trait.
 | `bergman policy match` | — | Which tables each rule matches |
 
 Global flags: `--config`, `--format text|json`, `--audit-log <path>`, `--log <level>`.
-`bergman run` and `bergman status` exit `2` when an operation failed or was
-refused, so a scheduler or a check that reads only exit codes still notices.
+`bergman run` and `bergman status` exit `2` when an operation failed or was refused,
+or a table could not be examined.
 
 📡 A daemon started with `--listen` serves `/metrics`, `/health`, `/status` and
 (with `--events`) `/events`. `bergman status --daemon http://host:9090` reads
@@ -154,29 +154,24 @@ maintenance bought. [Operating →](https://hupe1980.github.io/bergman/docs/oper
 
 ## 🛡️ Safety
 
-- 🔒 **Nothing destructive is on by default.** Compaction, orphan deletion and
-  expiration's file cleanup default off; metadata-only snapshot expiration is on.
-- 📖 **A table Bergman cannot fully read is refused**, and every manifest walk is
-  all-or-nothing, so nothing is deleted on a partial reading.
-- 👻 **Orphan removal has eight independent checks**, including a 24-hour grace
-  floor, segment-wise containment, re-verification before deleting, a deletion
-  ceiling, and a refusal when the listing and the metadata share no file.
+- 🔒 **Whatever rewrites data or deletes files is opt-in.** Only metadata-only
+  snapshot expiration is on by default.
+- 📖 **All or nothing.** A table Bergman cannot fully read is refused, so nothing
+  is deleted on a partial reading.
+- 👻 **Ten independent checks before an orphan goes**, including a 24-hour grace
+  floor, re-verification and a ceiling per run.
   [Orphans →](https://hupe1980.github.io/bergman/docs/orphans/)
-- 🎯 **One deleter**: orphan removal and expiration cleanup share one blast-radius
-  ceiling, audit record and bounded deletion path.
-- 🧩 **A rewrite never drops a delete file another file still needs**, and every
-  file group's row count must land between a floor and a ceiling taken from
-  metadata.
-- 🏷️ **Every value stays in its column.** Columns are read and written by field
-  id, and column bounds are rounded outwards so no reader skips a row.
-- 🔢 **Carried-forward files keep their sequence numbers; manifests keep their
-  partition spec; a moved branch keeps its retention.**
-- ⚖️ **Commits are compare-and-swap; a lost one is rebuilt, never re-offered.** A
-  429/503 is retried; a 409/412 replans.
-- 🧾 **Every operation is auditable**: `--audit-log` writes JSON Lines, and a
-  deletion manifest is written before the first delete.
-- 🤫 **Secrets never reach a log**: credentials and catalog config redact in
-  `Debug`. `POST /events` can require a bearer token (`--events-token-env`).
+- 🤝 **`gc.enabled = false` is honoured**: no snapshot expires and no file is
+  deleted, because another table may share them.
+- 🏷️ **Every value stays in its column, every row is accounted for.** Columns are
+  matched by field id, each input file's footer is checked before it is read, and
+  a row count outside what the metadata allows stops the commit.
+- 🧩 **A rewrite never drops a delete file another file still needs.**
+- ⚖️ **Commits are compare-and-swap.** A lost one is rebuilt, never re-offered, and
+  one whose answer never arrived is looked up in the table.
+- 🧾 **Auditable**: `--audit-log` writes JSON Lines, and the list of files is
+  written before the first delete.
+- 🤫 **Secrets never reach a log.**
 
 ---
 
@@ -201,9 +196,8 @@ cargo add bergman --no-default-features --features catalog-rest,storage-s3
 ```
 
 No global state, no background threads, the caller's async runtime, and
-concurrency limits as parameters. Both catalog clients share one token source,
-renewed on demand. `MaintenanceObserver` hooks metrics, events or an approval
-gate — `operation_starting` returning `false` vetoes an operation:
+concurrency limits as parameters. `MaintenanceObserver` hooks metrics, events or
+an approval gate — `operation_starting` returning `false` vetoes an operation:
 
 ```rust
 #[async_trait::async_trait]

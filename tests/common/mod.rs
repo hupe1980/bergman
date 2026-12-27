@@ -110,14 +110,19 @@ impl TestTable {
     /// to get that from somewhere else. Only a partitioned table shows whether
     /// it does.
     pub fn partitioned() -> Result<Self> {
-        use iceberg::spec::{Transform, UnboundPartitionSpec};
+        Self::partitioned_as("id", iceberg::spec::Transform::Identity)
+    }
+
+    /// Partitioned by `id` under one field of this name and transform.
+    pub fn partitioned_as(name: &str, transform: iceberg::spec::Transform) -> Result<Self> {
+        use iceberg::spec::UnboundPartitionSpec;
 
         let dir = tempfile::tempdir().expect("temp dir");
         let location = format!("file://{}", dir.path().display());
 
         let spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "id", Transform::Identity)
+            .add_partition_field(1, name, transform)
             .expect("partition field")
             .build();
 
@@ -820,6 +825,9 @@ pub struct InMemoryCommitter {
     /// For exercising the give-up path: a table being written hard keeps
     /// winning, and the right response is to come back next cycle.
     pub always_conflict: Mutex<bool>,
+    /// When set, the next commit's answer is lost: `Some(true)` after it was
+    /// applied, `Some(false)` without it being applied.
+    pub lose_next_answer: Mutex<Option<bool>>,
 }
 
 impl InMemoryCommitter {
@@ -830,6 +838,7 @@ impl InMemoryCommitter {
             attempts: Mutex::new(0),
             fail_next_as_conflict: Mutex::new(false),
             always_conflict: Mutex::new(false),
+            lose_next_answer: Mutex::new(None),
         }
     }
 
@@ -866,6 +875,17 @@ impl TableCommitter for InMemoryCommitter {
             });
         }
 
+        let lost = self.lose_next_answer.lock().unwrap().take();
+        let unanswered = || {
+            Err(Error::CommitUnknown {
+                table: ident.to_string(),
+                detail: "504 Gateway Timeout".into(),
+            })
+        };
+        if lost == Some(false) {
+            return unanswered();
+        }
+
         let mut current = self.metadata.lock().unwrap();
 
         // Exactly what a catalog does: every precondition, then the updates.
@@ -885,6 +905,9 @@ impl TableCommitter for InMemoryCommitter {
 
         *current = builder.build().map_err(Error::from)?.metadata;
         *self.commits.lock().unwrap() += 1;
+        if lost.is_some() {
+            return unanswered();
+        }
         Ok(())
     }
 }
@@ -1219,8 +1242,17 @@ impl TestTable {
             file_name_generator,
         );
 
+        // A spec whose every field is void still writes a tuple: one null each.
+        let spec = metadata.default_partition_spec();
+        let partition = (!spec.fields().is_empty() && spec.is_unpartitioned()).then(|| {
+            iceberg::spec::PartitionKey::new(
+                spec.as_ref().clone(),
+                schema.clone(),
+                iceberg::spec::Struct::from_iter(spec.fields().iter().map(|_| None)),
+            )
+        });
         let mut writer = EqualityDeleteFileWriterBuilder::new(rolling, config)
-            .build(None)
+            .build(partition)
             .await
             .map_err(|e| Error::Storage(Box::new(e)))?;
 
@@ -1530,4 +1562,18 @@ pub async fn read_by_field_id(table: &Table) -> Result<Vec<String>> {
     }
     rows.sort();
     Ok(rows)
+}
+
+/// The same data file recorded under another path.
+pub fn with_path(file: &DataFile, path: &str) -> DataFile {
+    iceberg::spec::DataFileBuilder::default()
+        .content(file.content_type())
+        .file_path(path.to_string())
+        .file_format(file.file_format())
+        .record_count(file.record_count())
+        .file_size_in_bytes(file.file_size_in_bytes())
+        .partition(file.partition().clone())
+        .partition_spec_id(0)
+        .build()
+        .expect("data file")
 }

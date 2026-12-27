@@ -1,7 +1,10 @@
 +++
 title = "Configuration"
-description = "Every setting in bergman.toml: catalogs, defaults, rules and limits."
+description = "Reference for every setting in bergman.toml: catalogs, storage, snapshots, orphan files, compaction, manifests, schedules and limits."
 weight = 4
+
+[extra]
+seo_title = "bergman.toml configuration reference"
 +++
 One TOML file. Every setting is optional: what it leaves unset falls through to
 the [catalog's policy](#catalog-policy) when one is read, then the table's
@@ -58,7 +61,8 @@ policy_source = "polaris"
 The catalog policy fills only what a matching rule and `[defaults]` leave unset.
 It never recruits a table no rule matches (use a catch-all rule to let Polaris
 drive everything) and never sets orphan `mode`. A table whose policy cannot be
-read is skipped that cycle, with the reason in the plan. Fields and mapping:
+read is skipped that cycle, and a policy Bergman cannot apply turns that
+operation off for the table; the plan gives the reason. Fields and mapping:
 [Policies](@/docs/policies.md#catalog-policy).
 
 ## `[defaults]` and `[[rules]]`
@@ -142,11 +146,15 @@ match    = "prod.streaming.**"
 schedule = "0 */2 * * *"
 ```
 
-When a table is evaluated, not whether anything runs — measurements decide
-that. Five-field crontab (at second zero) or six-field with seconds.
-[`bergman daemon`](@/docs/operating.md#as-a-daemon) wakes at the earliest due
-schedule and evaluates **only the tables that rule matches**. `bergman run`
-ignores `schedule`; scope it with `--table`.
+When [`bergman daemon`](@/docs/operating.md#as-a-daemon) evaluates a table, not
+whether anything runs — measurements decide that. A rule's `schedule` **replaces**
+`--interval` for the tables the rule governs; one in `[defaults]` does so for
+every table whose rule states none. `bergman run` ignores it; scope it with
+`--table`.
+
+Five-field crontab in UTC, or six-field with seconds first. Weekdays count as
+crontab's do (`0` and `7` are Sunday). Restricting both the day of the month and
+the weekday is a startup error.
 
 ### `skip`
 
@@ -184,9 +192,11 @@ operation_timeout         = "1h"           # optional; bounds unbounded waiting
   reported and reclaimed by the next pass. `0` is refused at startup.
 - `max_rewrite_bytes_per_run` is charged per operation, and only to
   [compaction](@/docs/compaction.md). When it cannot cover everything, tables
-  are ordered most-fragmented-first and the rest is reported as **deferred**.
-  Expiration, manifest rewriting and orphan removal never consume it, so a table
-  too fragmented to compact still keeps its history and manifests in check.
+  are ordered most-fragmented-first and spent **partition by partition**, so a
+  table larger than the budget is worked through over several cycles; the rest is
+  reported as **deferred**. A partition larger than the whole budget can never be
+  compacted, and the plan says so.
+  Expiration, manifest rewriting and orphan removal never consume it.
 - `maintenance_window` governs when work *begins*; a cycle under way finishes.
   Outside it, `run` reports every planned table as deferred and
   [`daemon`](@/docs/operating.md#as-a-daemon) sleeps to the window's edge. **The

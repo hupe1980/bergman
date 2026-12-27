@@ -1,13 +1,13 @@
 +++
 title = "Compaction"
-description = "How Bergman compacts Iceberg tables without Spark: what triggers a rewrite, which files it reads, how deletes and schema changes are handled, and what is refused."
+description = "How Bergman compacts Apache Iceberg tables without Spark: what triggers a rewrite, which files it reads, how deletes and schema changes are handled."
 weight = 8
+
+[extra]
+seo_title = "Apache Iceberg compaction without Spark"
 +++
 Compaction rewrites a partition's small files into larger ones, with its delete
-files applied — so the surviving rows are written back plainly and the delete
-files that hid the rest are retired. The commit removes data files, which
-`iceberg-rust` has no transaction action for; Bergman builds it in its
-[own commit layer](@/docs/architecture.md#commit-layer).
+files applied: the surviving rows are written back and the delete files retired.
 
 ## Triggers, not schedules {#triggers}
 
@@ -33,9 +33,10 @@ max_file_size_ratio = 1.8       # above this x target -> unsplittable
 min_file_age        = "1h"
 ```
 
-## The four triggers
+## What triggers a rewrite {#what-triggers}
 
-Evaluation is **per partition**, the granularity a rewrite commits at.
+Small files, oversized files and delete files each trigger one; a settle time holds
+all three back. Evaluation is **per partition**.
 
 ### Small files
 
@@ -158,10 +159,6 @@ one group, not the partition.
        in 3 partitions, 12 delete files retired
 ```
 
-A group commits when it holds more than one file, an oversized one, or any
-delete file. `min_input_files` is a trigger and is evaluated only by the
-planner.
-
 ### Order and failure bound
 
 Groups run **best value per byte first**, so a cycle cut short — window closing,
@@ -172,8 +169,7 @@ byte budget exhausted, process killed — has done its most worthwhile work.
 | **Cost** | The bytes the group reads and writes, exact from the manifests |
 | **Benefit** | `\|inputs − outputs\|`, plus the delete files applying to the group |
 
-Ties break to partition key and index, so an unchanged table is worked in the
-same order every run. Each group commits against the snapshot the previous one
+Each group commits against the snapshot the previous one
 produced. After **three groups fail in a row** the table is left for the next
 cycle.
 
@@ -233,9 +229,6 @@ sequence number. Nothing runs when the manifest list has no delete manifest.
 | Sort | DataFusion | Spills |
 | Write | upstream `RollingFileWriter` | Real `DataFile`s with full column metrics |
 
-- **The plan shape is asserted.** The join uses `IS NOT DISTINCT FROM`, which
-  becomes a hash join only through a conservative optimizer rule; the test suite
-  checks the physical plan for `HashJoinExec` with nulls-equal on.
 - **Nulls match**, as Iceberg's equality deletes require — SQL `=` would keep
   every row whose key is null.
 - **Files are bucketed by which deletes apply to them**, taken from upstream's
@@ -286,8 +279,7 @@ With no delete applying, the two coincide and the check is an equality.
 A data file carried through a rewritten manifest keeps **its own** sequence
 number, so later delete files still apply to it. Newly written files take the
 new snapshot's number, which is what retires the deletes applied to their
-contents. The commit layer uses `add_existing_file` for survivors and
-`add_file` for replacements.
+contents.
 
 ## What is refused
 
@@ -304,15 +296,15 @@ Every refusal names its reason:
 - **An encrypted table** (`encryption.key-id`). Its manifests and manifest lists
   are encrypted and Bergman does not decrypt them. Snapshot expiration still
   runs, because it needs no manifest.
-- **A schema history that cannot be read back safely** — see
+- **A data file whose columns would be read back wrongly** — see
   [Schema changes](#schema-changes).
 - **A v3 data file without its rows' lineage** — see [below](#format-v3).
 - **A rewrite whose row count is wrong**, as above.
 
 Group-level refusals leave the rest of the table compacted, and a table where no
 group could be rewritten reports `refused`, `conflicted` or `failed` rather than
-a no-op. The refusals that apply to a whole table — encrypted, non-Parquet,
-schema history — appear as a **note** on the plan.
+a no-op. The refusals that apply to a whole table — encrypted, non-Parquet —
+appear as a **note** on the plan.
 
 ## Schema changes {#schema-changes}
 
@@ -322,18 +314,19 @@ by field id. Columns added, dropped, renamed, reordered, or widened (`int` to
 come out right. Before writing, the field ids of the stream are compared with
 those of the schema, and a mismatch refuses the group.
 
-`iceberg` 0.11.0 resolves some changes another way and returns wrong values
-rather than an error, so Bergman refuses a table whose metadata holds a schema
-that differs from the current one by:
+Some files `iceberg` 0.11.0 would read back wrongly **without an error**, and a
+rewrite would make that permanent. Before reading a file, Bergman opens its
+footer and compares how its columns are stored with what the table declares. It
+leaves out a file with:
 
-- a nested field renamed, moved, or replaced;
-- a top-level rename together with a reorder;
-- any other type change, such as `date` to `timestamp`;
-- every column being replaced.
+- a type the reader does not convert, such as `date` where the table says
+  `timestamp`, or `binary` where it says `string` — it would read as null;
+- a nested column in a file without field ids, as `add_files` imports from Hive
+  or Spark — it would read as null too, name mapping or not;
+- a nested field added, renamed, moved or replaced since the file was written.
 
-The refusal ends when the old schema leaves the table's metadata. A nested field
-*added* since a file was written fails that file's group and leaves the file as
-it was; files written afterwards are compacted.
+A file left out stays exactly as it was and is named with the column in the run
+report. Every other file of the partition is compacted.
 
 ## Format v3 {#format-v3}
 

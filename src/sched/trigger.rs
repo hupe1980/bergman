@@ -1,31 +1,27 @@
 //! When a cycle should run.
 //!
-//! A policy rule may carry a `schedule`; tables whose rule does not fall back
-//! to the daemon's interval. The daemon sleeps until the *earliest* of them,
-//! because a cycle evaluates every table anyway — the health analyzer is what
-//! decides whether a given table has work, and it costs a handful of metadata
-//! reads to ask.
+//! Every maintained table has one [`Cadence`]: its rule's `schedule`, the one in
+//! `[defaults]`, or the daemon's interval. A [`Timetable`] holds an **absolute**
+//! due time per cadence, and a due time moves only when a cycle takes it.
 //!
-//! Waking more often than the busiest rule asks for would be waste; waking less
-//! often would silently stretch that rule's cadence.
+//! That is what makes three things true that a countdown recomputed on every
+//! wake-up gets wrong: a commit notification does not restart the interval, two
+//! schedules due at the same minute both run, and one that comes due while a
+//! cycle is still working runs next rather than not at all.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
 use crate::error::Result;
-use crate::policy::Policy;
+use crate::policy::{Cadence, Policy};
 
 /// Why a cycle ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trigger {
-    /// The daemon's own interval elapsed.
-    Interval,
-    /// A rule's cron expression came due.
-    Schedule {
-        /// The rule pattern whose schedule fired.
-        pattern: String,
-    },
+    /// These cadences came due.
+    Timer(BTreeSet<Cadence>),
     /// Tables were reported as changed.
     Event {
         /// How many, after the debounce window collapsed a burst.
@@ -36,206 +32,235 @@ pub enum Trigger {
 impl std::fmt::Display for Trigger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Trigger::Interval => f.write_str("interval"),
-            Trigger::Schedule { pattern } => write!(f, "schedule for \"{pattern}\""),
+            Trigger::Timer(due) => {
+                for (i, cadence) in due.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" + ")?;
+                    }
+                    write!(f, "{cadence}")?;
+                }
+                Ok(())
+            }
+            Trigger::Event { tables: 1 } => f.write_str("1 changed table"),
             Trigger::Event { tables } => write!(f, "{tables} changed tables"),
         }
     }
 }
 
-/// The schedules a policy declares, compiled once.
-///
-/// The daemon's own interval is not here: it is a deadline the caller carries
-/// across wake-ups, and holding a copy of it would invite recomputing it from
-/// `now`. See [`TriggerSet::next_after`].
+/// When each cadence is next due.
 #[derive(Debug)]
-pub struct TriggerSet {
-    schedules: Vec<(String, cron::Schedule)>,
+pub struct Timetable {
+    entries: Vec<Entry>,
 }
 
-impl TriggerSet {
-    /// Compile every rule's schedule.
-    ///
-    /// Compiling here rather than per wakeup means a malformed expression is a
-    /// startup failure — though policy validation has already rejected one, so
-    /// reaching an error here would mean the two disagree.
-    pub fn from_policy(policy: &Policy) -> Result<Self> {
-        let mut schedules = Vec::new();
-        for (pattern, expression) in policy.schedules() {
-            schedules.push((
-                pattern.to_string(),
-                crate::policy::parse_schedule(expression)?,
-            ));
+#[derive(Debug)]
+struct Entry {
+    cadence: Cadence,
+    recurrence: Recurrence,
+    due: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+enum Recurrence {
+    Every(chrono::Duration),
+    Cron(Box<cron::Schedule>),
+}
+
+impl Recurrence {
+    /// `None` for a schedule with no future occurrence — `0 0 30 2 *`, say. It
+    /// never fires, which is what the operator wrote.
+    fn after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Every(interval) => Some(
+                now.checked_add_signed(*interval)
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
+            ),
+            Self::Cron(schedule) => schedule.after(&now).next(),
         }
-        Ok(Self { schedules })
     }
+}
 
-    /// How long until the next trigger fires, and which one.
+impl Timetable {
+    /// The cadences a policy asks for, first due after `now`.
     ///
-    /// `interval_due` is the *absolute* moment the interval next comes round,
-    /// and it is a parameter rather than `now + interval` because the daemon
-    /// also wakes on commit notifications and recomputes this on every wake-up.
-    /// Measured from `now`, a table committed to more often than the interval
-    /// would reset the clock forever and the periodic sweep would never run.
-    pub fn next_after(
-        &self,
-        now: DateTime<Utc>,
-        interval_due: DateTime<Utc>,
-    ) -> (Duration, Trigger) {
-        let until_interval = (interval_due - now).to_std().unwrap_or(Duration::ZERO);
-        let mut soonest = (until_interval, Trigger::Interval);
-
-        for (pattern, schedule) in &self.schedules {
-            let Some(next) = schedule.after(&now).next() else {
-                // A schedule with no future occurrence — `0 0 30 2 *`, say.
-                // It never fires, which is what the operator wrote.
-                continue;
+    /// The interval is on it only when some table follows it, or when nothing
+    /// else would ever wake the daemon.
+    pub fn new(policy: &Policy, interval: Duration, now: DateTime<Utc>) -> Result<Self> {
+        let every = || {
+            Recurrence::Every(chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX))
+        };
+        let mut entries = Vec::new();
+        for cadence in policy.cadences() {
+            let recurrence = match &cadence {
+                Cadence::Interval => every(),
+                Cadence::Cron(expression) => {
+                    Recurrence::Cron(Box::new(crate::policy::parse_schedule(expression)?))
+                }
             };
-
-            let delay = (next - now).to_std().unwrap_or(Duration::ZERO);
-            if delay < soonest.0 {
-                soonest = (
-                    delay,
-                    Trigger::Schedule {
-                        pattern: pattern.clone(),
-                    },
-                );
+            if let Some(due) = recurrence.after(now) {
+                entries.push(Entry {
+                    cadence,
+                    recurrence,
+                    due,
+                });
             }
         }
-
-        soonest
+        if entries.is_empty() {
+            let recurrence = every();
+            entries.push(Entry {
+                cadence: Cadence::Interval,
+                due: recurrence.after(now).unwrap_or(DateTime::<Utc>::MAX_UTC),
+                recurrence,
+            });
+        }
+        Ok(Self { entries })
     }
 
-    /// How many rule schedules are compiled.
-    pub fn len(&self) -> usize {
-        self.schedules.len()
+    /// The earliest due time. It may already have passed.
+    pub fn next_due(&self) -> DateTime<Utc> {
+        self.entries
+            .iter()
+            .map(|e| e.due)
+            .min()
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
     }
 
-    /// Whether any rule declares a schedule.
-    pub fn is_empty(&self) -> bool {
-        self.schedules.is_empty()
+    /// Every cadence due by `now`, without taking it.
+    pub fn due_by(&self, now: DateTime<Utc>) -> BTreeSet<Cadence> {
+        self.entries
+            .iter()
+            .filter(|e| e.due <= now)
+            .map(|e| e.cadence.clone())
+            .collect()
+    }
+
+    /// Take every cadence due by `now`, moving each to its next occurrence.
+    ///
+    /// Occurrences missed while a cycle ran collapse into one: evaluating a
+    /// table twice in a row says nothing the first did not.
+    pub fn take_due(&mut self, now: DateTime<Utc>) -> BTreeSet<Cadence> {
+        let due = self.due_by(now);
+        for entry in self.entries.iter_mut().filter(|e| e.due <= now) {
+            entry.due = entry
+                .recurrence
+                .after(now)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        }
+        due
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     use super::*;
-    use crate::policy::Config;
+    use crate::policy::{Config, TableRef};
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     fn policy(toml: &str) -> Policy {
         Policy::compile(&Config::from_toml(toml).unwrap()).unwrap()
     }
 
-    /// The interval's deadline, `interval` from now — what a daemon that has
-    /// just started, or has just run an interval cycle, holds.
-    fn due_in(interval: Duration) -> (DateTime<Utc>, DateTime<Utc>) {
-        let now = Utc::now();
-        (now, now + chrono::Duration::from_std(interval).unwrap())
+    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 15, hour, minute, 0).unwrap()
+    }
+
+    fn cron(expression: &str) -> Cadence {
+        Cadence::Cron(expression.into())
+    }
+
+    fn set<const N: usize>(cadences: [Cadence; N]) -> BTreeSet<Cadence> {
+        BTreeSet::from(cadences)
     }
 
     #[test]
     fn with_no_schedules_the_interval_governs() {
-        let triggers =
-            TriggerSet::from_policy(&policy("[[rules]]\nmatch = \"prod.**\"\n")).unwrap();
-
-        assert!(triggers.is_empty());
-        let (now, due) = due_in(Duration::from_secs(3600));
-        let (delay, trigger) = triggers.next_after(now, due);
-        assert_eq!(delay, Duration::from_secs(3600));
-        assert_eq!(trigger, Trigger::Interval);
+        let mut t =
+            Timetable::new(&policy("[[rules]]\nmatch = \"prod.**\"\n"), HOUR, at(0, 0)).unwrap();
+        assert_eq!(t.next_due(), at(1, 0));
+        assert!(t.take_due(at(0, 59)).is_empty());
+        assert_eq!(t.take_due(at(1, 0)), set([Cadence::Interval]));
+        assert_eq!(t.next_due(), at(2, 0));
     }
 
     #[test]
-    fn the_interval_counts_down_rather_than_restarting() {
-        // The bug this signature exists to prevent. The daemon recomputes its
-        // wake-up on every event, so an interval measured from `now` would
-        // restart on each notification — and a table committed to more often
-        // than the interval would keep the periodic sweep from ever running.
-        // Tables that *stopped* being written would then never have their
-        // snapshots expired, and no orphan scan would ever happen.
-        let triggers =
-            TriggerSet::from_policy(&policy("[[rules]]\nmatch = \"prod.**\"\n")).unwrap();
-
-        let now = Utc::now();
-        let due = now + chrono::Duration::seconds(3600);
-
-        // Half an hour later — after any number of event-driven cycles — the
-        // interval is half an hour away, not another full hour.
-        let (delay, _) = triggers.next_after(now + chrono::Duration::seconds(1800), due);
-        assert_eq!(delay, Duration::from_secs(1800));
-
-        // And once it is overdue it fires immediately rather than going
-        // negative or wrapping.
-        let (delay, trigger) = triggers.next_after(now + chrono::Duration::seconds(7200), due);
-        assert_eq!(delay, Duration::ZERO);
-        assert_eq!(trigger, Trigger::Interval);
+    fn a_due_time_does_not_move_until_it_is_taken() {
+        // The daemon asks again on every commit notification. A countdown from
+        // `now` would restart each time, and a busy table would keep the
+        // periodic sweep from ever running.
+        let t =
+            Timetable::new(&policy("[[rules]]\nmatch = \"prod.**\"\n"), HOUR, at(0, 0)).unwrap();
+        for minute in 0..59 {
+            assert!(t.due_by(at(0, minute)).is_empty());
+            assert_eq!(t.next_due(), at(1, 0));
+        }
+        assert_eq!(t.due_by(at(5, 0)), set([Cadence::Interval]));
     }
 
-    #[test]
-    fn the_soonest_schedule_wins_over_a_longer_interval() {
-        // A rule asking for every two hours must not be stretched to a daily
-        // interval, so the daemon wakes for the rule.
-        let triggers = TriggerSet::from_policy(&policy(
-            "[[rules]]\nmatch = \"prod.**\"\nschedule = \"0 */2 * * *\"\n",
-        ))
-        .unwrap();
+    const TWO_SCHEDULES: &str = "[[rules]]\nmatch = \"prod.a.**\"\nschedule = \"0 3 * * *\"\n\n\
+                                 [[rules]]\nmatch = \"prod.b.**\"\nschedule = \"0 */3 * * *\"\n";
 
-        let (now, due) = due_in(Duration::from_secs(86400));
-        let (delay, trigger) = triggers.next_after(now, due);
-        assert!(delay <= Duration::from_secs(2 * 3600), "{delay:?}");
+    #[test]
+    fn schedules_due_at_one_minute_are_both_taken() {
+        let mut t = Timetable::new(&policy(TWO_SCHEDULES), HOUR, at(2, 30)).unwrap();
+        assert_eq!(t.next_due(), at(3, 0));
         assert_eq!(
-            trigger,
-            Trigger::Schedule {
-                pattern: "prod.**".into()
-            }
+            t.take_due(at(3, 0)),
+            set([cron("0 3 * * *"), cron("0 */3 * * *")])
         );
+        assert_eq!(t.next_due(), at(6, 0));
     }
 
     #[test]
-    fn a_short_interval_wins_over_a_distant_schedule() {
-        // The reverse: a daily rule must not stop a five-minute daemon waking.
-        let triggers = TriggerSet::from_policy(&policy(
-            "[[rules]]\nmatch = \"prod.**\"\nschedule = \"0 3 * * *\"\n",
-        ))
-        .unwrap();
-
-        let (now, due) = due_in(Duration::from_secs(300));
-        let (delay, trigger) = triggers.next_after(now, due);
-        assert_eq!(delay, Duration::from_secs(300));
-        assert_eq!(trigger, Trigger::Interval);
+    fn a_schedule_that_came_due_during_a_cycle_is_still_due_after_it() {
+        // Started at 02:30 on something else, finished at 07:10. Both came due
+        // in between, and the three-hourly one twice: it runs once.
+        let mut t = Timetable::new(&policy(TWO_SCHEDULES), HOUR, at(2, 30)).unwrap();
+        assert!(t.next_due() < at(7, 10));
+        assert_eq!(t.take_due(at(7, 10)).len(), 2);
+        assert_eq!(t.next_due(), at(9, 0));
     }
 
     #[test]
-    fn several_schedules_resolve_to_the_earliest() {
-        let triggers = TriggerSet::from_policy(&policy(
-            "[[rules]]\nmatch = \"prod.slow.**\"\nschedule = \"0 3 * * *\"\n\n\
-                 [[rules]]\nmatch = \"prod.fast.**\"\nschedule = \"*/5 * * * *\"\n",
-        ))
-        .unwrap();
+    fn the_interval_is_absent_when_no_table_follows_it() {
+        // Otherwise every cycle of it would list the catalog to select nothing.
+        let t = Timetable::new(&policy(TWO_SCHEDULES), Duration::from_secs(60), at(1, 0)).unwrap();
+        assert_eq!(t.next_due(), at(3, 0));
 
-        assert_eq!(triggers.len(), 2);
-        let (now, due) = due_in(Duration::from_secs(86400));
-        let (delay, trigger) = triggers.next_after(now, due);
-        assert!(delay <= Duration::from_secs(300), "{delay:?}");
+        // With nothing maintained there is no other cadence, and a daemon that
+        // could never wake would look like one that had hung.
+        let t = Timetable::new(&policy(""), HOUR, at(1, 0)).unwrap();
+        assert_eq!(t.next_due(), at(2, 0));
+    }
+
+    #[test]
+    fn a_table_follows_exactly_the_cadence_that_governs_it() {
+        let p = policy(
+            "[defaults]\nschedule = \"0 5 * * *\"\n\n\
+             [[rules]]\nmatch = \"prod.a.hot\"\nschedule = \"*/5 * * * *\"\n\n\
+             [[rules]]\nmatch = \"prod.a.tmp\"\nskip = true\n\n\
+             [[rules]]\nmatch = \"prod.a.**\"\n",
+        );
+        let cadence = |name: &str| p.cadence(&TableRef::new("prod", ["a"], name));
+        assert_eq!(cadence("hot"), Some(cron("*/5 * * * *")));
+        // `[defaults]` supplies a schedule the way it supplies everything else.
+        assert_eq!(cadence("cold"), Some(cron("0 5 * * *")));
+        assert_eq!(cadence("tmp"), None);
+        assert_eq!(p.cadences(), set([cron("*/5 * * * *"), cron("0 5 * * *")]));
+    }
+
+    #[test]
+    fn the_trigger_says_what_woke_the_daemon() {
         assert_eq!(
-            trigger,
-            Trigger::Schedule {
-                pattern: "prod.fast.**".into()
-            }
+            Trigger::Timer(set([Cadence::Interval])).to_string(),
+            "interval"
         );
-    }
-
-    #[test]
-    fn the_trigger_says_which_rule_woke_the_daemon() {
-        // A daemon that only logged "running" would leave an operator unable to
-        // tell a schedule firing from an interval elapsing.
-        assert_eq!(Trigger::Interval.to_string(), "interval");
         assert_eq!(
-            Trigger::Schedule {
-                pattern: "prod.**".into()
-            }
-            .to_string(),
-            "schedule for \"prod.**\""
+            Trigger::Timer(set([Cadence::Interval, cron("0 3 * * *")])).to_string(),
+            "interval + schedule \"0 3 * * *\""
         );
+        assert_eq!(Trigger::Event { tables: 1 }.to_string(), "1 changed table");
     }
 }

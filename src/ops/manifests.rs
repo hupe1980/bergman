@@ -1,39 +1,23 @@
 //! Manifest rewriting.
 //!
-//! Every commit adds manifests, and nothing coalesces them. A table written
-//! once a minute accumulates thousands of small Avro files, and every query's
-//! planning phase opens all of them — so a table can be perfectly compacted at
-//! the data level and still plan slowly.
+//! Every commit adds manifests and nothing coalesces them, so a table can be
+//! well compacted and still plan slowly. This re-packs the same manifest
+//! *entries* into fewer, larger manifests. No data file is read or written.
+//! Upstream has no action for it, so it commits through [`crate::commit`].
 //!
-//! The fix costs nothing but metadata: re-pack the same manifest *entries* into
-//! fewer, larger manifests. No data file is read or written, no row moves, and
-//! the table's contents are bit-for-bit identical afterwards. It is the
-//! cheapest real win available in Iceberg maintenance, and upstream has no
-//! action for it — so Bergman commits it through its own commit layer
-//! ([`crate::commit`]).
+//! # The rules
 //!
-//! # The rule that matters
+//! **Entries are packed together only when they share a partition spec and a
+//! content type.** An entry's partition tuple is meaningless against any other
+//! spec, and merging across specs silently mis-prunes files at query time.
 //!
-//! **Entries may only be packed together when they share a partition spec and
-//! a content type.** A manifest carries exactly one `partition_spec_id`, and an
-//! entry's partition tuple is meaningless against any other spec — so merging
-//! a spec-0 entry into a spec-1 manifest re-interprets its partition values and
-//! silently mis-prunes files at query time. Nothing fails; queries just start
-//! returning wrong answers.
-//!
-//! # And the rule that makes it worth doing
-//!
-//! **Entries are clustered by partition before they are packed.** A manifest
-//! list records each manifest's partition *summary*, and that summary is what
-//! lets a query skip a manifest without opening it. Packing entries in arrival
-//! order gives every manifest a summary spanning the whole table — fewer
-//! manifests, all of which must now be read, which is worse than what the
-//! rewrite started with. Java's `RewriteManifests` clusters the same way.
+//! **Entries are clustered by partition before they are packed**, as Java's
+//! `RewriteManifests` does. A query skips a manifest by its partition *summary*;
+//! packing in arrival order gives every manifest a summary spanning the table.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use iceberg::TableIdent;
 use iceberg::spec::{
     DataContentType, FormatVersion, ManifestEntry, ManifestFile, ManifestStatus,
     ManifestWriterBuilder, Operation, PartitionSpec, Summary,
@@ -41,7 +25,7 @@ use iceberg::spec::{
 use iceberg::table::Table;
 use uuid::Uuid;
 
-use crate::commit::{BranchRetention, SnapshotProducer, TableCommitter};
+use crate::commit::{BranchRetention, SnapshotProducer};
 use crate::error::{Error, Result};
 use crate::ops::{MAX_COMMIT_ATTEMPTS, OpEnv, retry_delay};
 use crate::plan::{Changes, OperationResult};
@@ -56,13 +40,14 @@ use crate::util::human_bytes;
 pub async fn run(env: &OpEnv<'_>, settings: &EffectiveManifests) -> Result<OperationResult> {
     // Re-packing manifests means reading every one of them first.
     env.require_readable_manifests("rewrite-manifests")?;
+    env.require_partition_values("rewrite-manifests")?;
 
     let ident = env.ident;
     let ctx = env.ctx;
     let mut current = env.table.clone();
 
     for attempt in 0..MAX_COMMIT_ATTEMPTS {
-        match attempt_rewrite(&current, ident, env.committer, settings, ctx).await {
+        match attempt_rewrite(&current, env, settings).await {
             Ok(result) => return Ok(result),
             Err(e) if e.is_replan() && attempt + 1 < MAX_COMMIT_ATTEMPTS => {
                 tracing::debug!(
@@ -90,10 +75,8 @@ pub async fn run(env: &OpEnv<'_>, settings: &EffectiveManifests) -> Result<Opera
 
 async fn attempt_rewrite(
     table: &Table,
-    ident: &TableIdent,
-    committer: &dyn TableCommitter,
+    env: &OpEnv<'_>,
     settings: &EffectiveManifests,
-    ctx: crate::obs::OperationContext<'_>,
 ) -> Result<OperationResult> {
     let metadata = table.metadata();
 
@@ -207,7 +190,15 @@ async fn attempt_rewrite(
     };
 
     let (requirements, updates) = producer.install(Some(parent), manifests, summary).await?;
-    committer.commit(ident, requirements, updates, ctx).await?;
+    crate::ops::commit(
+        env.committer,
+        env.loader,
+        env.ident,
+        requirements,
+        updates,
+        env.ctx,
+    )
+    .await?;
 
     Ok(OperationResult::Succeeded {
         detail: format!(
@@ -229,22 +220,14 @@ enum ManifestKind {
 }
 
 /// Sort entries so that each packed manifest covers a narrow range of
-/// partitions.
-///
-/// A manifest list records every manifest's partition summary, and a query
-/// prunes on it: a manifest whose summary cannot contain the predicate's
-/// partition is never opened. Entries arriving in commit order are scattered
-/// across partitions, so packing them as they come produces manifests that each
-/// span the whole table — fewer files, every one of which must now be read,
-/// which is worse than what the rewrite started with.
+/// partitions, which is what lets a query skip it.
 ///
 /// Sorted by the rendered partition key, which is [`crate::health`]'s and is
 /// injective, so entries of one partition end up adjacent.
 ///
 /// The sort is **stable, and nothing breaks ties**: within a partition the
-/// entries keep the order the parent's manifests had, which is commit order. A
-/// table whose rows arrive in time order keeps that locality, and an arbitrary
-/// second key would reshuffle every entry in every partition to no purpose.
+/// entries keep commit order, and so the locality of a table written in time
+/// order.
 fn cluster_by_partition(
     entries: &mut [Arc<ManifestEntry>],
     spec: &PartitionSpec,

@@ -1,7 +1,10 @@
 +++
 title = "Operating"
-description = "Run Bergman as a Kubernetes CronJob or a daemon: sizing, credentials, exit codes, the audit trail, Prometheus metrics and the Grafana dashboard."
+description = "Run Iceberg maintenance as a Kubernetes CronJob or a daemon: sizing, credentials, exit codes, the audit trail, Prometheus metrics and Grafana."
 weight = 10
+
+[extra]
+seo_title = "Run Iceberg maintenance on Kubernetes or cron"
 +++
 `bergman run` performs one cycle and exits, so it fits a scheduler you already
 run.
@@ -66,14 +69,18 @@ declare:
 bergman daemon --interval 1h
 ```
 
-It sleeps until the earliest trigger fires. What wakes it decides what the cycle
-covers:
+Every maintained table has exactly **one** cadence: the `schedule` of the rule
+that governs it, else the one in `[defaults]`, else `--interval`. A table with a
+schedule is not evaluated on the interval as well.
 
 | Woken by | Evaluates |
 |---|---|
-| `--interval` | Every table the catalogs hold |
-| A rule's `schedule` | Only the tables that rule's pattern matches |
+| `--interval` | The tables no schedule covers |
+| A `schedule` | The tables whose cadence it is |
 | An event | Only the tables it was told about |
+
+Cadences due at the same moment share one cycle. The first interval cycle comes
+one interval after startup.
 
 ```toml
 [[rules]]
@@ -82,14 +89,18 @@ schedule = "*/15 * * * *"      # wakes every 15 minutes, for these tables only
 
 [[rules]]
 match    = "prod.archive.**"
-schedule = "0 3 * * *"         # nightly, for these
+schedule = "0 3 * * 1"         # Mondays at 03:00 UTC, for these
 ```
+
+Schedules are read as `crontab` reads them, in **UTC**: `0` and `7` are Sunday,
+and names (`MON-FRI`) work. An expression restricting both the day of the month
+and the weekday is refused, because tools disagree on what it means.
 
 ```yaml
 # As a Deployment rather than a CronJob, when you want the metrics endpoint.
 containers:
   - name: bergman
-    args: ["daemon", "--interval", "1h", "--metrics-addr", "0.0.0.0:9090"]
+    args: ["daemon", "--interval", "1h", "--listen", "0.0.0.0:9090"]
     ports:
       - { name: metrics, containerPort: 9090 }
     livenessProbe:
@@ -110,9 +121,9 @@ curl -XPOST localhost:9090/events -H 'content-type: application/json' \
 ```
 
 An event cycle plans only the tables it names. Notifications within the debounce
-window collapse into one cycle. Timers still fire: `--interval` is an absolute
-deadline that only an interval cycle advances, so no stream of events can
-postpone the periodic sweep.
+window collapse into one cycle. Timers still fire: every cadence has an absolute
+due time that only its own cycle advances, so no stream of events can postpone
+one.
 
 Bergman carries no NATS or Kafka client; bridge from the bus you run, forwarding
 what it receives.
@@ -190,13 +201,11 @@ maintained
 It needs no configuration file and no credentials, so it works from a laptop
 pointed at a pod (`BERGMAN_DAEMON_URL` sets the address), and `--format json`
 prints exactly what `/status` serves. It exits `2` when an operation failed or was
-refused, or the last cycle failed outright — the same contract as `bergman run` —
-so it doubles as a check.
+refused, something could not be examined, or the last cycle failed outright, so it
+doubles as a check.
 
-A table leaves the list only when a cycle that examined it had nothing to say. An
-event for one table, or a cycle the byte budget stopped short of it, leaves what
-an earlier cycle said in place, with the cycle that said it. The board lives in
-memory: a restarted daemon starts empty and fills in on its first cycle.
+A table leaves the list when a cycle that examined it had nothing to say. The board
+lives in memory: a restarted daemon starts empty and fills in on its first cycle.
 
 `/status` names tables and carries the text of refusals and errors, the same
 content the daemon prints to its own output. It causes no work. Expose it where
@@ -244,7 +253,11 @@ compaction_parallelism = 2
 |---|---|
 | `0` | Everything that ran, ran. Includes no-ops and conflicts |
 | `1` | Bergman could not start: bad config, unreachable catalog |
-| `2` | The run completed, but an operation **failed or was refused** |
+| `2` | The run completed, but an operation **failed or was refused**, or a table or namespace could not be examined |
+
+A table that cannot be loaded or a namespace that cannot be listed is named under
+`could not be examined`, and everything else is maintained. A table dropped while
+the run was under way is not reported.
 
 Conflicts do not set the exit code: losing a commit to a foreground writer is
 the design working.
@@ -255,16 +268,25 @@ In order of preference:
 
 **Catalog-vended.** If your catalog vends storage credentials — Rustberg,
 Polaris, Lakekeeper, S3 Tables — Bergman holds no storage secret; it receives
-short-lived, prefix-scoped credentials per table.
+short-lived, prefix-scoped credentials per table, and uses them for listing and
+deleting too. Some catalogs vend only when asked:
+
+```toml
+[catalogs.properties]
+"header.X-Iceberg-Access-Delegation" = "vended-credentials"
+```
+
+A `header.*` property is sent with every catalog request.
 
 **Provider chain.** Instance roles, IRSA, workload identity.
 
 **OAuth2 client credentials.** `credential = "client-id:secret"` in
-`[catalogs.properties]`, optionally with `oauth2-server-uri` and `scope` — the
-properties every Iceberg client reads. The catalog read client and Bergman's
-commit client present the token of **one** token source, which renews on demand
+`[catalogs.properties]`, optionally with `oauth2-server-uri`, `scope`, `audience`
+and `resource` — the properties every Iceberg client reads. The catalog read client
+and Bergman's commit client present the token of **one** token source, which renews on demand
 within a minute of expiry; concurrent requests wait for one renewal. There is no
-timer — see [Long-lived processes](@/docs/library.md#long-lived).
+timer — see [Long-lived processes](@/docs/library.md#long-lived). A token whose
+lifetime the server does not state is renewed after five minutes.
 
 **Environment.** `token_env` names the variable holding a static bearer token.
 Bergman does not renew a token it was handed.
@@ -286,7 +308,7 @@ CatalogConfig { name: "prod", uri: "https://polaris.example.com/api/catalog",
 ```
 
 A property is redacted when its name contains `secret`, `key`, `token`,
-`credential`, `password` or `sas`.
+`credential`, `password`, `sas` or `connection-string`, or starts with `header.`.
 
 ### Least privilege
 
@@ -345,7 +367,7 @@ absent rather than zero.
 
 Every record names the rule that matched and the measurement that fired.
 Deletion manifests carry the complete file list and are written **before** the
-first delete.
+first delete; if one cannot be written, nothing is deleted.
 
 ```bash
 # What was deleted last night?
@@ -397,7 +419,7 @@ BERGMAN_LOG=bergman::ops=debug bergman run   # per-module filtering
 Built with the `metrics` feature and served by the daemon:
 
 ```bash
-bergman daemon --metrics-addr 0.0.0.0:9090
+bergman daemon --listen 0.0.0.0:9090
 ```
 
 | Metric | Labels | What it is |
@@ -446,7 +468,7 @@ and pick your Prometheus data source.
 > ```
 
 Metrics are recorded whether or not an endpoint serves them, so adding
-`--metrics-addr` later gives history from that moment.
+`--listen` later gives history from that moment.
 
 `/health` reports **liveness, not readiness**: it does not check the catalog, so
 a brief catalog outage does not get a working process restarted.

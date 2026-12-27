@@ -38,6 +38,9 @@ pub struct MaintenancePlan {
     pub tables: Vec<TablePlan>,
     /// Tables examined and found healthy, or excluded.
     pub uneventful: Vec<Uneventful>,
+    /// What could not be examined, and why.
+    #[serde(default)]
+    pub unexamined: Vec<Unexamined>,
     /// Tables the byte budget could not cover this cycle.
     ///
     /// Carried on the plan rather than logged and forgotten: a run that quietly
@@ -59,6 +62,65 @@ pub struct Uneventful {
     pub reason: UneventfulReason,
 }
 
+/// Something in a catalog that could not be looked at: a table, a namespace, or
+/// the catalog itself.
+///
+/// One of these does not stop a cycle — the rest is maintained — and it does
+/// make the run need attention, because a table nobody can read is a table
+/// nobody is maintaining.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unexamined {
+    /// The catalog.
+    pub catalog: String,
+    /// The namespace; empty when the catalog could not be listed at all.
+    pub namespace: Vec<String>,
+    /// The table; absent when the namespace could not be listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// What went wrong.
+    pub error: String,
+}
+
+impl Unexamined {
+    /// A table that could not be read.
+    pub fn table(table: &TableRef, error: impl std::fmt::Display) -> Self {
+        Self {
+            catalog: table.catalog.clone(),
+            namespace: table.namespace.clone(),
+            table: Some(table.name.clone()),
+            error: error.to_string(),
+        }
+    }
+
+    /// Whether `table` is this, or inside it.
+    pub fn covers(&self, table: &TableRef) -> bool {
+        table.catalog == self.catalog
+            && match &self.table {
+                Some(name) => table.namespace == self.namespace && table.name == *name,
+                None => table.namespace.starts_with(&self.namespace),
+            }
+    }
+}
+
+impl std::fmt::Display for Unexamined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.catalog)?;
+        for part in self.namespace.iter().chain(&self.table) {
+            write!(f, ".{part}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The condition of a catalog's tables, as `bergman inspect` reports it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Inspection {
+    /// Every table examined, in table order.
+    pub tables: Vec<TableHealth>,
+    /// What could not be examined, and why.
+    pub unexamined: Vec<Unexamined>,
+}
+
 /// Why a table has no work planned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]
@@ -77,15 +139,6 @@ pub enum UneventfulReason {
     Settling,
     /// The table has never been written to.
     Empty,
-    /// The table could not be examined.
-    ///
-    /// One unreadable table does not stop a cycle: the rest are maintained and
-    /// this is reported. A run that aborted on the first permission error would
-    /// be a run that never completes in a large deployment.
-    Failed {
-        /// What went wrong.
-        error: String,
-    },
 }
 
 /// What maintenance would do to one table.
@@ -129,13 +182,26 @@ pub struct Operation {
     /// `run` acts on exactly what `plan` displayed. Empty for table-wide
     /// operations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<crate::health::PartitionKey>,
+    pub targets: Vec<Target>,
     /// Whether a rewrite takes every file of its targets rather than the ones
     /// whose size or deletes call for it (see [`PlanContext::rewrite_all`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rewrite_all: bool,
     /// What it is expected to change.
     pub estimate: Estimate,
+}
+
+/// One partition a rewrite acts on, and what that costs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Target {
+    /// Which partition.
+    pub partition: crate::health::PartitionKey,
+    /// Files the rewrite reads there.
+    pub input_files: usize,
+    /// Their size.
+    pub input_bytes: u64,
+    /// Files it leaves.
+    pub output_files: usize,
 }
 
 /// The kinds of maintenance Bergman performs.
@@ -268,17 +334,16 @@ impl MaintenancePlan {
 
     /// Apply a global byte budget, deferring the rewrites that do not fit.
     ///
-    /// Tables are ordered most-fragmented-first, so a budget too small for
-    /// everything buys the most improvement it can. What does not fit is
-    /// returned rather than dropped: a plan that silently truncated would read
-    /// as "this is all there was to do".
+    /// Tables are ordered most-fragmented-first, and what does not fit is
+    /// returned rather than dropped.
     ///
-    /// **Charged per operation, not per table, and only to the operations that
-    /// read data files.** Deferring a whole table because its compaction did
-    /// not fit would stop that table's manifests coalescing and its snapshots
-    /// expiring — it would grow its planning cost and its history without bound
-    /// *because* it was too fragmented to compact, which is the opposite of
-    /// what a cost control is for. See [`OperationKind::reads_data_files`].
+    /// **Partition by partition**, because that is what a rewrite commits: a table
+    /// larger than the budget is worked through over several cycles. A single
+    /// partition larger than the budget cannot be, and its note says so.
+    ///
+    /// **Charged only to the operations that read data files.** Deferring the
+    /// whole table would let its manifests and history grow *because* it was too
+    /// fragmented to compact. See [`OperationKind::reads_data_files`].
     pub fn apply_budget(&mut self, max_bytes: u64) -> Vec<TableRef> {
         // Most-fragmented first. Small files are the metric because they are
         // what a rewrite actually fixes; a large table already at target size
@@ -294,33 +359,55 @@ impl MaintenancePlan {
         let mut kept = Vec::with_capacity(self.tables.len());
 
         for mut table in std::mem::take(&mut self.tables) {
-            let before = table.operations.len();
-            table.operations.retain(|op| {
-                if !op.kind.reads_data_files() {
+            let mut waiting = 0;
+            let mut total = 0;
+            let mut oversized = Vec::new();
+            table.operations.retain_mut(|op| {
+                if !op.kind.reads_data_files() || op.targets.is_empty() {
                     return true;
                 }
-                let cost = op.estimate.input_bytes;
-                if cost == 0 {
-                    return true;
-                }
-                if spent.saturating_add(cost) <= max_bytes {
-                    spent = spent.saturating_add(cost);
-                    return true;
-                }
-                false
+                total += op.targets.len();
+                op.targets.retain(|target| {
+                    let fits = spent.saturating_add(target.input_bytes) <= max_bytes;
+                    if fits {
+                        spent += target.input_bytes;
+                    } else if target.input_bytes > max_bytes {
+                        oversized.push(target.clone());
+                    } else {
+                        waiting += 1;
+                    }
+                    fits
+                });
+                op.estimate = Estimate {
+                    input_files: op.targets.iter().map(|t| t.input_files).sum(),
+                    input_bytes: op.targets.iter().map(|t| t.input_bytes).sum(),
+                    output_files: op.targets.iter().map(|t| t.output_files).sum(),
+                    ..op.estimate
+                };
+                !op.targets.is_empty()
             });
 
-            if table.operations.len() < before {
-                deferred.push(table.table.clone());
-                // Never silent, even when the table stays in the plan for its
-                // metadata-only half: an operator reading the run report has to
-                // be able to tell "compacted" from "compaction deferred, the
-                // rest ran".
+            // Never silent, even when the table stays in the plan: an operator
+            // reading the run report has to be able to tell "compacted" from
+            // "partly compacted, the rest is waiting".
+            if waiting > 0 {
                 table.notes.push(format!(
-                    "{} rewrite operations deferred: the cycle's \
-                     limits.max_rewrite_bytes_per_run budget is spent",
-                    before - table.operations.len()
+                    "compaction of {waiting} of {total} partitions deferred to a later cycle: \
+                     limits.max_rewrite_bytes_per_run is spent"
                 ));
+            }
+            if let Some(first) = oversized.first() {
+                table.notes.push(format!(
+                    "{} of {total} partitions can never be compacted: partition {} alone would \
+                     read {}, and limits.max_rewrite_bytes_per_run is {}",
+                    oversized.len(),
+                    first.partition,
+                    crate::util::human_bytes(first.input_bytes),
+                    crate::util::human_bytes(max_bytes),
+                ));
+            }
+            if waiting > 0 || !oversized.is_empty() {
+                deferred.push(table.table.clone());
             }
 
             // A table left with nothing to do still carries its notes, and they
@@ -351,6 +438,18 @@ mod tests {
     use super::*;
     use crate::health::{FileHealth, ManifestHealth, SnapshotHealth, TableHealth};
 
+    fn target(value: &str, input_bytes: u64) -> Target {
+        Target {
+            partition: crate::health::PartitionKey {
+                spec_id: 0,
+                value: value.into(),
+            },
+            input_files: 1,
+            input_bytes,
+            output_files: 1,
+        }
+    }
+
     fn plan_with(name: &str, ops: Vec<(OperationKind, u64)>) -> TablePlan {
         let table = TableRef::new("prod", ["db"], name);
         let policy = crate::policy::Policy::compile(
@@ -376,7 +475,9 @@ mod tests {
                 files: FileHealth::default(),
                 partitions: Vec::new(),
                 unreadable: None,
-                schema_hazard: None,
+                misread_partitions: None,
+                missed_deletes: None,
+                gc_disabled: None,
             },
             policy: effective,
             operations: ops
@@ -384,7 +485,11 @@ mod tests {
                 .map(|(kind, input_bytes)| Operation {
                     kind,
                     reason: "test".into(),
-                    targets: Vec::new(),
+                    targets: if kind == OperationKind::Compact {
+                        vec![target("only", input_bytes)]
+                    } else {
+                        Vec::new()
+                    },
                     rewrite_all: false,
                     estimate: Estimate {
                         input_bytes,
@@ -413,6 +518,7 @@ mod tests {
                 ],
             )],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
 
@@ -426,10 +532,33 @@ mod tests {
             "metadata-only work is not charged against a rewrite budget"
         );
         assert!(
-            kept.notes[0].contains("deferred"),
-            "the partial deferral must not be silent: {:?}",
+            kept.notes[0].contains("can never be compacted"),
+            "one partition over the whole budget is not merely waiting: {:?}",
             kept.notes
         );
+    }
+
+    #[test]
+    fn a_table_larger_than_the_budget_is_worked_through_partition_by_partition() {
+        // Charged as one piece it would be deferred every cycle, forever.
+        let mut table = plan_with("t", vec![(OperationKind::Compact, 0)]);
+        table.operations[0].targets = vec![target("a", 60), target("b", 60), target("c", 30)];
+        let mut plan = MaintenancePlan {
+            generated_at: Utc::now(),
+            tables: vec![table],
+            uneventful: Vec::new(),
+            unexamined: Vec::new(),
+            deferred: Vec::new(),
+        };
+
+        let deferred = plan.apply_budget(100);
+
+        assert_eq!(deferred.len(), 1);
+        let op = &plan.tables[0].operations[0];
+        assert_eq!(op.targets.len(), 2, "`a` and `c` fit; `b` waits");
+        assert_eq!(op.estimate.input_bytes, 90, "the estimate is what will run");
+        let notes = &plan.tables[0].notes;
+        assert!(notes[0].contains("1 of 3 partitions deferred"), "{notes:?}");
     }
 
     #[test]
@@ -448,6 +577,7 @@ mod tests {
                 ],
             )],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
 
@@ -471,6 +601,7 @@ mod tests {
             generated_at: Utc::now(),
             tables: vec![plan_with("t", vec![(OperationKind::Compact, 1_000)])],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
         bare.retain_operations(&[OperationKind::ExpireSnapshots]);
@@ -481,6 +612,7 @@ mod tests {
             generated_at: Utc::now(),
             tables: vec![plan_with("t", vec![(OperationKind::Compact, 1_000)])],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
         annotated.tables[0]
@@ -511,6 +643,7 @@ mod tests {
                 ],
             )],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
 
@@ -540,6 +673,7 @@ mod tests {
             generated_at: Utc::now(),
             tables: vec![plan_with("t", vec![(OperationKind::Compact, 1_000)])],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
 
@@ -558,6 +692,7 @@ mod tests {
                 plan_with("c", vec![(OperationKind::Compact, 100)]),
             ],
             uneventful: Vec::new(),
+            unexamined: Vec::new(),
             deferred: Vec::new(),
         };
 

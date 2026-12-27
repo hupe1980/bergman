@@ -52,6 +52,15 @@ async fn expire_now(
     fixture: &TestTable,
     settings: &bergman::policy::EffectiveSnapshots,
 ) -> OperationResult {
+    try_expire(fixture, settings)
+        .await
+        .expect("expiration runs")
+}
+
+async fn try_expire(
+    fixture: &TestTable,
+    settings: &bergman::policy::EffectiveSnapshots,
+) -> bergman::Result<OperationResult> {
     let table = fixture.table();
     let table_ref = TableRef::new("prod", ["db"], "events");
 
@@ -73,9 +82,7 @@ async fn expire_now(
     // cutoff without the test having to sleep.
     env.now = Utc::now() + chrono::Duration::hours(1);
 
-    expire::run(&env, &fixture.catalog(), settings)
-        .await
-        .expect("expiration runs")
+    expire::run(&env, &fixture.catalog(), settings).await
 }
 
 /// A table with `snapshots` appends, each adding one file.
@@ -249,4 +256,25 @@ async fn expiration_is_on_by_default_but_deletion_is_not() {
         settings.max_age.value,
         Duration::from_secs(5 * 24 * 60 * 60)
     );
+}
+
+#[tokio::test]
+async fn a_table_that_forbids_collection_keeps_its_snapshots() {
+    for (gc, kept) in [("true", 1), ("false", 3)] {
+        let fixture = TestTable::with_properties(&[("gc.enabled", gc)]).unwrap();
+        for i in 0..3 {
+            let file = fixture.write_data_file(&[(i, "row")]).await.unwrap();
+            fixture.append(vec![file]).await.unwrap();
+        }
+        let result = try_expire(&fixture, &snapshot_policy(AGGRESSIVE_DELETING)).await;
+        assert_eq!(fixture.table().metadata().snapshots().len(), kept);
+        if kept == 3 {
+            // By name: a library caller must be able to tell a refusal from a
+            // catalog that is broken.
+            assert!(
+                matches!(&result, Err(bergman::Error::Refused { reason, .. }) if reason.contains("gc.enabled")),
+                "{result:?}"
+            );
+        }
+    }
 }

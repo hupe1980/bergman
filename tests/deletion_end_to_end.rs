@@ -453,3 +453,80 @@ async fn the_bytes_reported_are_those_of_the_files_that_went() {
         "{result:?}"
     );
 }
+
+/// A seeded table with these properties, one old unreferenced file, and what
+/// scanning it came to. True when the file is still there.
+async fn scan_with_stray(
+    properties: &[(&str, &str)],
+    stray: &str,
+) -> (bergman::Result<OperationResult>, bool) {
+    let fixture = TestTable::with_properties(properties).unwrap();
+    let file = fixture.write_data_file(&[(1, "a")]).await.unwrap();
+    fixture.append(vec![file]).await.unwrap();
+    let stray = format!("{}/{stray}", fixture.location());
+    let store = store_for(&fixture, &[(&stray, Utc::now() - Duration::days(30))]).await;
+    let result = scan(&fixture, &store, &orphan_policy(DELETING)).await;
+    let kept = store.paths().contains(&stray);
+    (result, kept)
+}
+
+#[tokio::test]
+async fn a_table_whose_files_others_may_share_loses_none() {
+    let stray = "data/old-shared.parquet";
+    let (result, kept) = scan_with_stray(&[("gc.enabled", "true")], stray).await;
+    assert!(!kept, "{result:?}");
+
+    // A typo in a safety switch does not switch it off.
+    for off in ["false", "FALSE", "flase"] {
+        let (result, kept) = scan_with_stray(&[("gc.enabled", off)], stray).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("gc.enabled"), "{error}");
+        assert!(kept);
+    }
+}
+
+#[tokio::test]
+async fn hidden_paths_are_not_this_tables_to_delete() {
+    let (result, kept) = scan_with_stray(&[], "delta_log/0.json").await;
+    assert!(!kept, "{result:?}");
+    for hidden in ["_delta_log/0.json", "data/_SUCCESS", ".hoodie/x/y.commit"] {
+        let (result, kept) = scan_with_stray(&[], hidden).await;
+        assert!(kept, "{hidden}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_the_metadata_names_in_another_bucket_stops_the_scan() {
+    // One bucket under two names, and only part of the table recorded under
+    // each: the listing overlaps the metadata, so nothing else notices.
+    let old = Utc::now() - Duration::days(30);
+    let listed = |fixture: &TestTable, data: &str| {
+        format!(
+            "{}/data/{}",
+            fixture.location(),
+            data.rsplit('/').next().unwrap()
+        )
+    };
+    for alias in [false, true] {
+        let fixture = seeded().await;
+        let mut elsewhere = fixture.write_data_file(&[(3, "c")]).await.unwrap();
+        let key = listed(&fixture, elsewhere.file_path());
+        let recorded = if alias {
+            key.replace("file://", "s3://old-name")
+        } else {
+            "s3://old-name/unrelated/f.parquet".to_string()
+        };
+        elsewhere = common::with_path(&elsewhere, &recorded);
+        fixture.append(vec![elsewhere]).await.unwrap();
+        let store = store_for(&fixture, &[(&key, old)]).await;
+
+        let result = scan(&fixture, &store, &orphan_policy(DELETING)).await;
+        if alias {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("another bucket"), "{error}");
+            assert!(store.paths().contains(&key));
+        } else {
+            assert!(!store.paths().contains(&key), "{result:?}");
+        }
+    }
+}

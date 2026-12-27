@@ -13,9 +13,9 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Scope, Trigger};
+use super::Trigger;
 use crate::RunReport;
-use crate::plan::TableOutcome;
+use crate::plan::{TableOutcome, Unexamined};
 use crate::policy::TableRef;
 
 /// A point-in-time copy of a daemon's status, as `/status` serves it.
@@ -39,13 +39,18 @@ pub struct DaemonStatus {
     /// The latest outcome for every table that had work or a note, from
     /// whichever cycle last examined it, in table order.
     pub tables: Vec<TableStatus>,
+    /// What could not be examined when a cycle last tried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexamined: Vec<Unexamined>,
 }
 
 impl DaemonStatus {
-    /// Whether a cycle failed outright, or a table has a failed or refused
-    /// operation. Notes do not count, as they do not fail `bergman run`.
+    /// Whether a cycle failed outright, a table has a failed or refused
+    /// operation, or something could not be examined. Notes do not count, as
+    /// they do not fail `bergman run`.
     pub fn needs_attention(&self) -> bool {
-        self.last_cycle.as_ref().is_some_and(|c| c.error.is_some())
+        !self.unexamined.is_empty()
+            || self.last_cycle.as_ref().is_some_and(|c| c.error.is_some())
             || self.tables.iter().any(TableStatus::needs_attention)
     }
 }
@@ -130,6 +135,7 @@ struct Board {
     next: Option<NextCycle>,
     last_cycle: Option<CycleRecord>,
     tables: BTreeMap<TableRef, TableStatus>,
+    unexamined: Vec<Unexamined>,
 }
 
 impl Default for StatusBoard {
@@ -148,6 +154,7 @@ impl StatusBoard {
             next: None,
             last_cycle: None,
             tables: BTreeMap::new(),
+            unexamined: Vec::new(),
         })))
     }
 
@@ -161,6 +168,7 @@ impl StatusBoard {
             next: board.next.clone(),
             last_cycle: board.last_cycle.clone(),
             tables: board.tables.values().cloned().collect(),
+            unexamined: board.unexamined.clone(),
         }
     }
 
@@ -181,12 +189,12 @@ impl StatusBoard {
         });
     }
 
-    /// Record a finished cycle over `scope`.
+    /// Record a finished cycle, `covered` being the tables it was scoped to.
     pub(super) fn finished(
         &self,
         number: u64,
         trigger: &Trigger,
-        scope: &Scope,
+        covered: impl Fn(&TableRef) -> bool,
         outcome: Result<&RunReport, String>,
     ) {
         let mut board = self.write();
@@ -211,10 +219,26 @@ impl StatusBoard {
         };
 
         // Forget only what this cycle examined. The budget stopped short of
-        // a deferred table, so an earlier cycle's word on it stands.
-        board
-            .tables
-            .retain(|table, _| !covers(scope, table) || report.deferred.contains(table));
+        // a deferred table, and an unreadable one was never looked at, so an
+        // earlier cycle's word on either stands.
+        board.tables.retain(|table, _| {
+            !covered(table)
+                || report.deferred.contains(table)
+                || report.unexamined.iter().any(|u| u.covers(table))
+        });
+
+        // A timer lists the catalog, so it has just tried every namespace again;
+        // an event lists nothing and says nothing about one.
+        let listed = matches!(trigger, Trigger::Timer(_));
+        board.unexamined.retain(|u| match &u.table {
+            Some(name) => !covered(&TableRef::new(
+                u.catalog.clone(),
+                u.namespace.clone(),
+                name.clone(),
+            )),
+            None => !listed,
+        });
+        board.unexamined.extend(report.unexamined.iter().cloned());
 
         for outcome in &report.tables {
             board.tables.insert(
@@ -251,22 +275,15 @@ impl StatusBoard {
     }
 }
 
-/// Whether a cycle over `scope` examined `table`.
-fn covers(scope: &Scope, table: &TableRef) -> bool {
-    match scope {
-        Scope::Everything => true,
-        Scope::Matching(pattern) => {
-            // The daemon planned with this same pattern, so it compiled then.
-            crate::policy::TableMatcher::new(pattern).is_ok_and(|m| m.matches(table))
-        }
-        Scope::Tables(tables) => tables.contains(table),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::{OperationKind, OperationOutcome, OperationResult};
+    use crate::policy::Cadence;
+
+    fn interval() -> Trigger {
+        Trigger::Timer([Cadence::Interval].into())
+    }
 
     fn t(name: &str) -> TableRef {
         TableRef::new("prod", ["db"], name)
@@ -295,6 +312,7 @@ mod tests {
             finished_at: now,
             tables,
             deferred: Vec::new(),
+            unexamined: Vec::new(),
         }
     }
 
@@ -303,8 +321,8 @@ mod tests {
         let board = StatusBoard::new();
         board.finished(
             1,
-            &Trigger::Interval,
-            &Scope::Everything,
+            &interval(),
+            |_| true,
             Ok(&report(vec![refused(&t("a"))])),
         );
         assert!(board.snapshot().needs_attention());
@@ -320,7 +338,7 @@ mod tests {
         board.finished(
             2,
             &Trigger::Event { tables: 1 },
-            &Scope::Tables(vec![t("a")]),
+            |table| *table == t("a"),
             Ok(&report(vec![])),
         );
         let status = board.snapshot();
@@ -336,7 +354,7 @@ mod tests {
         board.finished(
             2,
             &Trigger::Event { tables: 1 },
-            &Scope::Tables(vec![t("b")]),
+            |table| *table == t("b"),
             Ok(&report(vec![])),
         );
         let status = board.snapshot();
@@ -346,20 +364,18 @@ mod tests {
     }
 
     #[test]
-    fn a_schedule_clears_only_what_its_pattern_matches() {
+    fn a_schedule_clears_only_the_tables_that_follow_it() {
         let board = StatusBoard::new();
         board.finished(
             1,
-            &Trigger::Interval,
-            &Scope::Everything,
+            &interval(),
+            |_| true,
             Ok(&report(vec![refused(&t("a")), refused(&t("b"))])),
         );
         board.finished(
             2,
-            &Trigger::Schedule {
-                pattern: "prod.db.a".into(),
-            },
-            &Scope::Matching("prod.db.a".into()),
+            &Trigger::Timer([Cadence::Cron("0 3 * * *".into())].into()),
+            |table| *table == t("a"),
             Ok(&report(vec![])),
         );
         let left: Vec<_> = board
@@ -378,10 +394,46 @@ mod tests {
         let board = board_with_a_refusal();
         let mut r = report(vec![]);
         r.deferred.push(t("a"));
-        board.finished(2, &Trigger::Interval, &Scope::Everything, Ok(&r));
+        board.finished(2, &interval(), |_| true, Ok(&r));
         let status = board.snapshot();
         assert_eq!(status.tables.len(), 1);
         assert_eq!(status.last_cycle.unwrap().deferred, vec![t("a")]);
+    }
+
+    #[test]
+    fn what_could_not_be_examined_stays_until_something_looks_again() {
+        let namespace = Unexamined {
+            catalog: "prod".into(),
+            namespace: vec!["db".into()],
+            table: None,
+            error: "403 Forbidden".into(),
+        };
+        let board = board_with_a_refusal();
+        let mut r = report(vec![]);
+        r.unexamined = vec![namespace, Unexamined::table(&t("b"), "bad metadata")];
+        board.finished(2, &interval(), |_| true, Ok(&r));
+
+        let status = board.snapshot();
+        assert!(status.needs_attention());
+        assert_eq!(status.unexamined.len(), 2);
+        assert_eq!(
+            status.tables.len(),
+            1,
+            "`a` is inside a namespace nobody read"
+        );
+
+        // An event for `b` settles `b` and says nothing about the namespace.
+        board.finished(
+            3,
+            &Trigger::Event { tables: 1 },
+            |table| *table == t("b"),
+            Ok(&report(vec![])),
+        );
+        assert_eq!(board.snapshot().unexamined.len(), 1);
+
+        // A timer that listed it again and found nothing wrong clears both.
+        board.finished(4, &interval(), |_| true, Ok(&report(vec![])));
+        assert!(!board.snapshot().needs_attention());
     }
 
     #[test]
@@ -389,12 +441,7 @@ mod tests {
         // An unreachable catalog examined nothing. A board that cleared itself
         // would turn an outage into a warehouse that looks healthy.
         let board = board_with_a_refusal();
-        board.finished(
-            2,
-            &Trigger::Interval,
-            &Scope::Everything,
-            Err("catalog unreachable".into()),
-        );
+        board.finished(2, &interval(), |_| true, Err("catalog unreachable".into()));
         let status = board.snapshot();
         assert_eq!(status.cycles, 2);
         assert_eq!(status.tables.len(), 1);
@@ -406,18 +453,13 @@ mod tests {
     #[test]
     fn a_running_cycle_is_visible_until_it_finishes() {
         let board = StatusBoard::new();
-        board.next_due(Utc::now(), &Trigger::Interval);
-        board.started(1, &Trigger::Interval);
+        board.next_due(Utc::now(), &interval());
+        board.started(1, &interval());
         let status = board.snapshot();
         assert_eq!(status.running.as_ref().map(|r| r.number), Some(1));
         assert!(status.next.is_none(), "a started cycle is no longer next");
 
-        board.finished(
-            1,
-            &Trigger::Interval,
-            &Scope::Everything,
-            Ok(&report(vec![])),
-        );
+        board.finished(1, &interval(), |_| true, Ok(&report(vec![])));
         assert!(board.snapshot().running.is_none());
     }
 

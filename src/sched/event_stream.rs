@@ -1,22 +1,9 @@
 //! Reacting to table changes instead of polling for them.
 //!
-//! A cron cadence is a guess: too slow and a streaming table stays fragmented
-//! for an hour, too fast and a quiet catalog is rescanned for nothing.
-//! `Lakekeeper` made the point by scheduling its own maintenance after commits
-//! rather than on a timer.
-//!
-//! # Bergman does not speak to a broker
-//!
-//! `Lakekeeper` emits `CloudEvents` to NATS or Kafka. Bergman deliberately does not
-//! carry a client for either: pulling a message broker into a maintenance
-//! engine imports exactly the operational footprint the project exists to
-//! avoid, and it would make the *default* deployment — a static binary and a
-//! catalog — carry a dependency almost nobody uses.
-//!
-//! So this is a channel, not a consumer. Whatever already receives events in
-//! your deployment calls [`Events::notify`]; a subscriber you write, a bridge,
-//! or the binary's own `CloudEvents` endpoint. Bergman owns the trigger and the
-//! debounce; the transport stays yours.
+//! This is a channel, not a consumer: Bergman carries no NATS or Kafka client.
+//! Whatever already receives events in your deployment calls
+//! [`Events::notify`] — a subscriber you write, a bridge, or the binary's own
+//! `CloudEvents` endpoint. Bergman owns the trigger and the debounce.
 
 use std::collections::HashSet;
 use std::time::Duration;

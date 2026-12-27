@@ -90,3 +90,101 @@ async fn a_finished_cycle_is_on_the_status_endpoint() {
     assert!(last.error.is_none(), "{:?}", last.error);
     assert!(last.summary.is_some());
 }
+
+/// A catalog of two namespaces: `open`, whose one table answers every load with
+/// `table`, and `locked`, whose tables may not be listed. Counts listings.
+async fn partly_readable_catalog(
+    table: axum::http::StatusCode,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::extract::{Path, RawQuery};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let refused = |status: StatusCode| {
+        let body = serde_json::json!({"error": {
+            "message": "no", "type": "Refused", "code": status.as_u16(),
+        }});
+        (status, axum::Json(body)).into_response()
+    };
+    let listings = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&listings);
+    let app = Router::new()
+        .route(
+            "/v1/config",
+            get(|| async { axum::Json(serde_json::json!({"defaults": {}, "overrides": {}})) }),
+        )
+        .route(
+            "/v1/namespaces",
+            get(move |RawQuery(query): RawQuery| async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let roots = query.is_none_or(|q| !q.contains("parent"));
+                let found = if roots {
+                    vec![["open"], ["locked"]]
+                } else {
+                    vec![]
+                };
+                axum::Json(serde_json::json!({ "namespaces": found }))
+            }),
+        )
+        .route(
+            "/v1/namespaces/{namespace}/tables",
+            get(move |Path(namespace): Path<String>| async move {
+                if namespace == "locked" {
+                    return refused(StatusCode::FORBIDDEN);
+                }
+                axum::Json(serde_json::json!({
+                    "identifiers": [{"namespace": ["open"], "name": "t"}]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}",
+            get(move || async move { refused(table) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (uri, listings)
+}
+
+async fn connect(uri: &str) -> Bergman {
+    let config = Config::from_toml(&format!(
+        "[[catalogs]]\nname = \"prod\"\nkind = \"rest\"\nuri = \"{uri}\"\n\n\
+         [[rules]]\nmatch = \"prod.**\"\n"
+    ))
+    .unwrap();
+    Bergman::builder(config).build().await.unwrap()
+}
+
+#[tokio::test]
+async fn what_cannot_be_examined_reaches_the_report() {
+    use axum::http::StatusCode;
+
+    let (uri, _) = partly_readable_catalog(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let bergman = connect(&uri).await;
+    let report = bergman.run(&bergman.plan().await.unwrap()).await.unwrap();
+    let names: Vec<String> = report.unexamined.iter().map(ToString::to_string).collect();
+    assert!(names.contains(&"prod.locked".to_string()), "{names:?}");
+    assert!(names.contains(&"prod.open.t".to_string()), "{names:?}");
+    assert!(report.needs_attention(), "a cron job reads only this");
+
+    // Explained from the rules alone, and saying so.
+    let table = bergman::policy::TableRef::new("prod", ["open"], "t");
+    assert!(bergman.explain(&table).await.unwrap().unread.is_some());
+}
+
+#[tokio::test]
+async fn an_event_for_a_dropped_table_costs_no_listing_and_no_alarm() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::Ordering;
+
+    let (uri, listings) = partly_readable_catalog(StatusCode::NOT_FOUND).await;
+    let bergman = connect(&uri).await;
+    let table = bergman::policy::TableRef::new("prod", ["open"], "t");
+    let before = listings.load(Ordering::SeqCst);
+    let plan = bergman.plan_tables(&[table]).await.unwrap();
+    assert!(plan.unexamined.is_empty(), "{:?}", plan.unexamined);
+    assert_eq!(listings.load(Ordering::SeqCst), before);
+}

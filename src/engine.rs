@@ -1,6 +1,6 @@
 //! The engine: the public entry point the CLI and every embedder drive.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -8,17 +8,18 @@ use futures::stream::{self, StreamExt};
 use iceberg::Catalog;
 use uuid::Uuid;
 
-use crate::catalog::CatalogConfig;
+use crate::catalog::{CatalogConfig, DiscoveredTable, Discovery};
 use crate::commit::TableCommitter;
 use crate::error::{Error, Result};
 use crate::health::TableHealth;
 use crate::obs::{MaintenanceObserver, NoopObserver, OperationContext};
 use crate::ops::store::{ObjectStore, OpendalStore};
 use crate::plan::{
-    MaintenancePlan, OperationKind, OperationOutcome, OperationResult, PlanContext, RunReport,
-    TableOutcome, TablePlan, TableWhy, Uneventful, UneventfulReason, evaluate,
+    Inspection, MaintenancePlan, OperationKind, OperationOutcome, OperationResult, PlanContext,
+    RunReport, TableOutcome, TablePlan, TableWhy, Uneventful, UneventfulReason, Unexamined,
+    evaluate,
 };
-use crate::policy::{Config, Decision, Policy, TableFacts, TableRef};
+use crate::policy::{Cadence, Config, Decision, Policy, TableFacts, TableRef};
 
 /// A configured maintenance engine.
 ///
@@ -65,24 +66,25 @@ struct ConnectedCatalog {
 
 /// Which of a catalog's tables a plan covers.
 ///
-/// The three ways a cycle is scoped, and they are genuinely different: the
-/// daemon's own interval means everything, a rule's `schedule` means that
-/// rule's pattern, and an event means a named list. Naming them here keeps
-/// `plan_where` one function rather than three.
+/// The ways a cycle is scoped, named here so `plan_where` is one function
+/// rather than four.
 enum Selection {
     /// Every table the catalogs hold.
     All,
     /// Every table one pattern matches.
     Matching(crate::policy::TableMatcher),
+    /// Every table evaluated at one of these cadences.
+    Due(BTreeSet<Cadence>),
     /// Exactly these.
-    Named(std::collections::HashSet<TableRef>),
+    Named(BTreeSet<TableRef>),
 }
 
 impl Selection {
-    fn keep(&self, table: &TableRef) -> bool {
+    fn keep(&self, table: &TableRef, policy: &Policy) -> bool {
         match self {
             Self::All => true,
             Self::Matching(matcher) => matcher.matches(table),
+            Self::Due(due) => policy.cadence(table).is_some_and(|c| due.contains(&c)),
             Self::Named(wanted) => wanted.contains(table),
         }
     }
@@ -94,6 +96,27 @@ enum Outcome {
     Work(Box<TablePlan>),
     /// There is not, and this is why.
     Nothing(UneventfulReason),
+    /// It could not be examined.
+    Failed(Error),
+}
+
+/// One table's effective policy, as `bergman policy explain` reports it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PolicyExplanation {
+    /// The table asked about.
+    pub table: TableRef,
+    /// What policy says about it.
+    pub decision: Decision,
+    /// Why the table's own properties, and its catalog's policy, are not in
+    /// the answer. `None` when they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
+}
+
+/// How a table that failed to examine is reported: not at all when the catalog
+/// says it no longer exists, since dropping a table is not a fault in it.
+fn unexamined(table: &TableRef, error: &Error) -> Option<Unexamined> {
+    (!error.is_not_found()).then(|| Unexamined::table(table, error))
 }
 
 /// Builder for [`Bergman`].
@@ -184,7 +207,7 @@ impl Bergman {
     ///
     /// Useful before Bergman is trusted to write anything: it answers "what is
     /// wrong with my tables" without changing one.
-    pub async fn inspect(&self) -> Result<Vec<TableHealth>> {
+    pub async fn inspect(&self) -> Inspection {
         self.inspect_where(&Selection::All).await
     }
 
@@ -193,30 +216,27 @@ impl Bergman {
     /// Scopes the *examination*, not the output. A table the pattern excludes
     /// is never read at all, which is what makes "what is wrong with this one
     /// namespace" cost a namespace's manifests rather than the warehouse's.
-    pub async fn inspect_matching(&self, pattern: &str) -> Result<Vec<TableHealth>> {
+    pub async fn inspect_matching(&self, pattern: &str) -> Result<Inspection> {
         let matcher = crate::policy::TableMatcher::new(pattern)
             .map_err(|e| Error::config(format!("{pattern:?}: {e}")))?;
-        self.inspect_where(&Selection::Matching(matcher)).await
+        Ok(self.inspect_where(&Selection::Matching(matcher)).await)
     }
 
-    async fn inspect_where(&self, selection: &Selection) -> Result<Vec<TableHealth>> {
+    async fn inspect_where(&self, selection: &Selection) -> Inspection {
         // One reading for the whole sweep, so two tables examined a minute apart
         // are still reported as of the same moment.
         let now = Utc::now();
-        let mut out = Vec::new();
+        let mut out = Inspection::default();
         let limit = self.policy.limits().max_parallel_tables.max(1);
 
         for catalog in &self.catalogs {
-            let discovered = crate::catalog::discover(&catalog.config, &catalog.client).await?;
+            let discovered = self.select(catalog, selection).await;
+            out.unexamined.extend(discovered.unexamined);
 
             // Same bounded concurrency `plan` uses: this is the same burst of
             // small metadata reads, and doing them one table at a time would
             // make inspecting a large catalog take minutes for no reason.
-            let examined: Vec<(TableRef, Result<TableHealth>)> = stream::iter(discovered)
-                .filter(|d| {
-                    let wanted = selection.keep(&d.table);
-                    async move { wanted }
-                })
+            let examined: Vec<(TableRef, Result<TableHealth>)> = stream::iter(discovered.tables)
                 .map(|d| async move {
                     let health = self
                         .examine(catalog, &d.table, now)
@@ -230,21 +250,49 @@ impl Bergman {
 
             for (table, health) in examined {
                 match health {
-                    Ok(health) => out.push(health),
+                    Ok(health) => out.tables.push(health),
                     // One unreadable table does not stop the sweep. A tool that
                     // aborted on the first permission error would never finish
                     // in a real deployment.
-                    Err(e) => {
-                        tracing::warn!(%table, error = %e, "table could not be examined")
-                    }
+                    Err(e) => out.unexamined.extend(unexamined(&table, &e)),
                 }
             }
         }
 
         // Completion order is whatever the concurrency produced; sorting makes
         // `bergman inspect` stable between runs.
-        out.sort_by(|a, b| a.table.cmp(&b.table));
-        Ok(out)
+        out.tables.sort_by(|a, b| a.table.cmp(&b.table));
+        out
+    }
+
+    /// The tables of one catalog a selection covers.
+    ///
+    /// Named tables are addressed directly, so reacting to one commit costs no
+    /// listing. `namespaces` still applies: it says which subtree this
+    /// deployment maintains, however a table came to its attention.
+    async fn select(&self, catalog: &ConnectedCatalog, selection: &Selection) -> Discovery {
+        let Selection::Named(wanted) = selection else {
+            let mut found = crate::catalog::discover(&catalog.config, &catalog.client).await;
+            found
+                .tables
+                .retain(|d| selection.keep(&d.table, &self.policy));
+            return found;
+        };
+
+        let mut found = Discovery::default();
+        for table in wanted {
+            if table.catalog != catalog.config.name || !catalog.config.holds(&table.namespace) {
+                continue;
+            }
+            match crate::catalog::to_table_ident(table) {
+                Ok(ident) => found.tables.push(DiscoveredTable {
+                    table: table.clone(),
+                    ident,
+                }),
+                Err(e) => found.unexamined.push(Unexamined::table(table, e)),
+            }
+        }
+        found
     }
 
     /// Every table the configured catalogs hold.
@@ -253,11 +301,20 @@ impl Bergman {
     /// between this and [`Bergman::inspect`], and it is the whole point:
     /// answering "which tables does my policy match" should cost a catalog
     /// listing, not a manifest walk of every table in the warehouse.
+    ///
+    /// An error when any namespace could not be listed: a short list would read
+    /// as the whole one.
     pub async fn tables(&self) -> Result<Vec<TableRef>> {
         let mut out = Vec::new();
         for catalog in &self.catalogs {
-            let discovered = crate::catalog::discover(&catalog.config, &catalog.client).await?;
-            out.extend(discovered.into_iter().map(|d| d.table));
+            let discovered = crate::catalog::discover(&catalog.config, &catalog.client).await;
+            if let Some(missed) = discovered.unexamined.first() {
+                return Err(Error::config(format!(
+                    "{missed} could not be listed: {}",
+                    missed.error
+                )));
+            }
+            out.extend(discovered.tables.into_iter().map(|d| d.table));
         }
         out.sort();
         Ok(out)
@@ -272,12 +329,16 @@ impl Bergman {
         self.plan_where(&Selection::All, false).await
     }
 
-    /// Plan only the tables a pattern matches.
+    /// Plan only the tables evaluated at one of these cadences.
     ///
-    /// What a rule's `schedule` means: a rule asking to be evaluated every five
-    /// minutes should cost five-minute evaluation of *its* tables, not of the
-    /// whole catalog. Without this, one aggressive schedule would set the
-    /// cadence for every table a deployment holds.
+    /// What a daemon's timer means. A rule asking to be evaluated every five
+    /// minutes should cost five-minute evaluation of *its* tables, not of every
+    /// table a deployment holds.
+    pub async fn plan_due(&self, due: BTreeSet<Cadence>) -> Result<MaintenancePlan> {
+        self.plan_where(&Selection::Due(due), false).await
+    }
+
+    /// Plan only the tables a pattern matches.
     pub async fn plan_matching(&self, pattern: &str) -> Result<MaintenancePlan> {
         let matcher = crate::policy::TableMatcher::new(pattern)
             .map_err(|e| Error::policy(format!("{pattern:?}: {e}")))?;
@@ -287,8 +348,8 @@ impl Bergman {
     /// Plan only the tables named.
     ///
     /// What an event-driven cycle wants: reacting to one table's commit should
-    /// not rescan a catalog of thousands. Tables that are not in the catalog,
-    /// or that no rule matches, are simply absent from the plan.
+    /// not list a catalog of thousands, and does not. A table the catalog no
+    /// longer has is absent from the plan.
     pub async fn plan_tables(&self, tables: &[TableRef]) -> Result<MaintenancePlan> {
         let wanted = Selection::Named(tables.iter().cloned().collect());
         self.plan_where(&wanted, false).await
@@ -374,9 +435,11 @@ impl Bergman {
         let now = Utc::now();
         let mut tables = Vec::new();
         let mut uneventful = Vec::new();
+        let mut missed = Vec::new();
 
         for catalog in &self.catalogs {
-            let discovered = crate::catalog::discover(&catalog.config, &catalog.client).await?;
+            let discovered = self.select(catalog, selection).await;
+            missed.extend(discovered.unexamined);
 
             // Bounded concurrency across tables: the analysis is a burst of
             // small metadata reads, and doing them one table at a time would
@@ -388,11 +451,7 @@ impl Bergman {
             // "if not, why not?" — the two questions are the same metadata
             // read, and asking twice would double the cost of every healthy
             // table, which is most of them.
-            let outcomes: Vec<(TableRef, Outcome)> = stream::iter(discovered)
-                .filter(|d| {
-                    let wanted = selection.keep(&d.table);
-                    async move { wanted }
-                })
+            let outcomes: Vec<(TableRef, Outcome)> = stream::iter(discovered.tables)
                 .map(|d| async move {
                     let outcome = self
                         .examine_for_plan(catalog, &d.table, now, rewrite_all)
@@ -407,6 +466,9 @@ impl Bergman {
                 match outcome {
                     Outcome::Work(plan) => tables.push(*plan),
                     Outcome::Nothing(reason) => uneventful.push(Uneventful { table, reason }),
+                    // One unreadable table does not stop the sweep, and the
+                    // reason reaches the plan rather than only a log line.
+                    Outcome::Failed(e) => missed.extend(unexamined(&table, &e)),
                 }
             }
         }
@@ -421,6 +483,7 @@ impl Bergman {
             generated_at: now,
             tables,
             uneventful,
+            unexamined: missed,
             deferred: Vec::new(),
         };
 
@@ -459,6 +522,7 @@ impl Bergman {
                 finished_at: Utc::now(),
                 tables: Vec::new(),
                 deferred: plan.tables.iter().map(|t| t.table.clone()).collect(),
+                unexamined: plan.unexamined.clone(),
             });
         }
 
@@ -522,24 +586,34 @@ impl Bergman {
             // Carried through from the plan, so a budgeted run reports what it
             // did not get to rather than looking complete.
             deferred: plan.deferred.clone(),
+            unexamined: plan.unexamined.clone(),
         })
     }
 
     /// Resolve one table's effective policy, for `bergman policy explain`.
-    pub async fn explain(&self, table: &TableRef) -> Result<Decision> {
+    ///
+    /// A table that cannot be read is still explained, from the rules and
+    /// defaults alone, and [`PolicyExplanation::unread`] says that is what the
+    /// answer rests on.
+    pub async fn explain(&self, table: &TableRef) -> Result<PolicyExplanation> {
         let catalog = self
             .catalog_for(table)
             .ok_or_else(|| Error::config(format!("no catalog named {:?}", table.catalog)))?;
 
-        let facts = match self.load(catalog, table).await {
-            Ok(loaded) => self.facts(catalog, table, &loaded).await?,
-            // Explaining a table that cannot be loaded is still useful: the
-            // rule and defaults layers resolve without it, and saying so beats
-            // refusing to answer.
-            Err(_) => TableFacts::unknown(),
+        let read = async {
+            let loaded = self.load(catalog, table).await?;
+            self.facts(catalog, table, &loaded).await
+        };
+        let (facts, unread) = match read.await {
+            Ok(facts) => (facts, None),
+            Err(e) => (TableFacts::unknown(), Some(e.to_string())),
         };
 
-        Ok(self.policy.decide(table, &facts))
+        Ok(PolicyExplanation {
+            table: table.clone(),
+            decision: self.policy.decide(table, &facts),
+            unread,
+        })
     }
 
     async fn run_table(
@@ -684,10 +758,15 @@ impl Bergman {
             #[cfg(feature = "compaction")]
             OperationKind::Compact => {
                 let settings = &table_plan.policy.compaction;
+                let targets: Vec<_> = operation
+                    .targets
+                    .iter()
+                    .map(|t| t.partition.clone())
+                    .collect();
                 if operation.rewrite_all {
-                    crate::ops::compact::run_all(&env, settings, &operation.targets).await
+                    crate::ops::compact::run_all(&env, settings, &targets).await
                 } else {
-                    crate::ops::compact::run(&env, settings, &operation.targets).await
+                    crate::ops::compact::run(&env, settings, &targets).await
                 }
             }
 
@@ -720,9 +799,13 @@ impl Bergman {
         catalog: &ConnectedCatalog,
         table: &iceberg::table::Table,
     ) -> Result<Box<dyn ObjectStore>> {
+        // The table's own, which are the catalog's properties plus whatever the
+        // catalog vended for this table when it was loaded.
+        let mut properties = catalog.config.properties.clone();
+        properties.extend(table.file_io().config().props().clone());
         Ok(Box::new(OpendalStore::for_location(
             table.metadata().location(),
-            &catalog.config.properties,
+            &properties,
         )?))
     }
 
@@ -747,13 +830,7 @@ impl Bergman {
 
         let (health, decision) = match self.examine(catalog, table, now).await {
             Ok(examined) => examined,
-            // One unreadable table does not stop the sweep, and the reason
-            // reaches the plan rather than only a log line.
-            Err(e) => {
-                return Outcome::Nothing(UneventfulReason::Failed {
-                    error: e.to_string(),
-                });
-            }
+            Err(e) => return Outcome::Failed(e),
         };
 
         // Re-decided with the table's own properties, which is the layer that

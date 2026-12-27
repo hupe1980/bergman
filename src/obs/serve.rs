@@ -69,7 +69,7 @@ impl EventToken {
 /// Length is folded into the accumulator rather than short-circuited on, so a
 /// wrong-length token costs the same as a wrong-value one.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut difference = (a.len() ^ b.len()) as u8;
+    let mut difference = u8::from(a.len() != b.len());
     // Zipping stops at the shorter input; the length difference above is what
     // makes that safe.
     for (x, y) in a.iter().zip(b.iter()) {
@@ -87,24 +87,15 @@ struct EventState {
     token: Option<EventToken>,
 }
 
-/// The same, plus an endpoint that accepts table-changed notifications.
-///
-/// `Lakekeeper` emits `CloudEvents` to NATS or Kafka, and Bergman carries a client
-/// for neither on purpose — a maintenance engine that dragged in a message
-/// broker would import the operational footprint it exists to avoid. This is
-/// the seam instead: a bridge from whatever bus you already run posts here, in
-/// four lines of whatever language that bridge is written in.
+/// The same, plus an endpoint that accepts table-changed notifications from a
+/// bridge to whatever bus you run.
 ///
 /// # `token`
 ///
 /// Unlike `/metrics` and `/health`, this endpoint *causes work*: a notification
-/// makes the daemon plan and maintain a table, which lists object storage and
-/// can rewrite data. An open one on a routable address lets anyone who can
-/// reach the port spend the warehouse's money.
-///
-/// `None` leaves it open — right on a loopback bind or behind a mesh that
-/// authenticates for you, wrong everywhere else. An argument rather than a
-/// default, so the choice is made rather than inherited.
+/// makes the daemon list object storage and rewrite data. `None` leaves it open,
+/// which is right only on a loopback bind or behind a mesh that authenticates
+/// for you.
 pub fn router_with_events(
     metrics: Arc<Metrics>,
     status: StatusBoard,
@@ -152,7 +143,9 @@ const TABLE_CHANGED: [&str; 3] = ["updateTable", "createTable", "registerTable"]
 ///   any JSON body carrying `specversion`), as Lakekeeper emits them: the table
 ///   is in the extension attributes `name` and `namespace` (parts joined by
 ///   0x1F), and `tabular-type` says whether it is a table at all.
-/// - **A `CloudEvent` in binary mode**: the same attributes as `ce-` headers.
+/// - **A `CloudEvent` in binary mode**: the same attributes as `ce-` headers,
+///   percent-encoded, which is the only way a header can carry the 0x1F between
+///   the parts of a nested namespace.
 ///
 /// A `CloudEvent` names a warehouse by Lakekeeper's id, not a catalog by
 /// Bergman's name, so a bridge says which configured catalog it speaks for:
@@ -168,7 +161,7 @@ fn notification(
             headers
                 .get(format!("ce-{name}"))
                 .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
+                .map(percent_decode)
         };
         return cloud_event(
             query,
@@ -199,6 +192,23 @@ fn notification(
     )))
 }
 
+/// Undo percent-encoding, leaving anything that is not an escape as it is.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(bytes[at]));
+        at += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 const BAD_SHAPE: &str = "expected {\"catalog\":…,\"namespace\":[…],\"table\":…} or a CloudEvent";
 
 fn cloud_event(
@@ -219,11 +229,12 @@ fn cloud_event(
         .flat_map(|q| q.split('&'))
         .find_map(|pair| pair.strip_prefix("catalog="))
         .filter(|c| !c.is_empty())
+        .map(percent_decode)
         .ok_or("a CloudEvent names no Bergman catalog; post it to /events?catalog=<name>")?;
     let namespace = namespace.ok_or("this CloudEvent carries no namespace extension")?;
     let name = name.ok_or("this CloudEvent carries no name extension")?;
     Ok(Notification::Table(crate::policy::TableRef::new(
-        catalog,
+        &catalog,
         namespace
             .split('\u{1f}')
             .map(str::to_string)
@@ -432,7 +443,7 @@ mod tests {
             router(Arc::new(Metrics::new()), board.clone()),
             router_with_events(Arc::new(Metrics::new()), board.clone(), sender, None),
         ];
-        board.started(7, &crate::sched::Trigger::Interval);
+        board.started(7, &crate::sched::Trigger::Event { tables: 1 });
 
         for router in routers {
             let response = router
@@ -690,6 +701,34 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"ab"));
         assert!(!constant_time_eq(b"ab", b"abc"));
         assert!(constant_time_eq(b"", b""));
+
+        // Lengths that agree in their low byte are still different lengths: a
+        // caller who found the first characters would otherwise be let in by
+        // padding.
+        let mut padded = b"abc".to_vec();
+        padded.resize(3 + 256, b'x');
+        assert!(!constant_time_eq(&padded, b"abc"));
+    }
+
+    #[test]
+    fn a_nested_namespace_survives_the_trip_through_a_header() {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("ce-specversion", "1.0"),
+            ("ce-type", "updateTable"),
+            ("ce-namespace", "analytics%1Fweb"),
+            ("ce-name", "caf%C3%A9 100%"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        assert_eq!(
+            notification(Some("catalog=prod"), &headers, b""),
+            Ok(Notification::Table(TableRef::new(
+                "prod",
+                ["analytics", "web"],
+                "café 100%"
+            )))
+        );
     }
 
     #[test]

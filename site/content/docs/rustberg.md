@@ -1,7 +1,10 @@
 +++
 title = "With Rustberg"
-description = "Bergman and Rustberg: a maintenance engine and a governing catalog, designed to pair and fully usable apart."
+description = "Use Bergman to maintain Iceberg tables in Rustberg, an authenticated REST catalog: a named principal, vended credentials and joined audit trails."
 weight = 21
+
+[extra]
+seo_title = "Bergman with the Rustberg Iceberg catalog"
 +++
 [Rustberg](https://github.com/hupe1980/rustberg) is the sister project: an
 authenticated, Cedar-policy-controlled Iceberg REST catalog. Rustberg leaves
@@ -52,8 +55,8 @@ short-lived, table-prefix-scoped credentials, write-scoped when Bergman may
 Compaction must read **every row**; rewriting through a row filter would destroy
 the rows it hides. Rustberg refuses to vend credentials or sign requests for a
 caller whose permits carry a `@row_filter` or `@column_mask`, so a mis-scoped
-principal cannot half-read a table into a rewrite; the refusal is reported. Give the maintenance principal no row filter or
-column mask.
+principal cannot half-read a table into a rewrite; the refusal is reported. Give the maintenance principal no row
+filter or column mask.
 
 ### Joined audit trails
 

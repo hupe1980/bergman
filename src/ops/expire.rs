@@ -37,6 +37,11 @@ pub async fn run(
     let table_ref = env.table_ref();
     let (observer, ctx, now) = (env.observer, env.ctx, env.now);
 
+    env.require_gc("expire-snapshots", table)?;
+    if let Some(reason) = &settings.unusable {
+        return Err(Error::refused("expire-snapshots", table_ref, reason));
+    }
+
     // Expiring snapshots is the one operation that needs no manifest: upstream's
     // action works from `metadata.json` alone. Its *cleanup* half does not, so
     // on a table whose manifests cannot be read the metadata half still runs and
@@ -83,7 +88,7 @@ pub async fn run(
     // A file that will not delete is not a failure of the expiration — the
     // metadata commit already succeeded and the table is correct. It is a leak,
     // and it is counted so it can be chased.
-    let deletion = match before {
+    let (deletion, outside) = match before {
         Some(before) => {
             delete_now_unreachable(
                 table_ref,
@@ -96,7 +101,7 @@ pub async fn run(
             )
             .await?
         }
-        None => Deletion::default(),
+        None => (Deletion::default(), 0),
     };
 
     let mut detail = format!("{removed} snapshots expired");
@@ -123,6 +128,13 @@ pub async fn run(
         }
         if deletion.failed > 0 {
             detail.push_str(&format!(" ({} could not be deleted)", deletion.failed));
+        }
+        if outside > 0 {
+            // Neither this operation nor the orphan scanner will ever take
+            // these, so this line is the only place anybody hears of them.
+            detail.push_str(&format!(
+                " ({outside} outside the table's location are left where they are)"
+            ));
         }
     }
 
@@ -221,6 +233,8 @@ fn is_conflict(err: &Error) -> bool {
 /// Deletion itself goes through [`crate::ops::delete`], the same path orphan
 /// removal uses: same blast-radius ceiling, same bounded concurrency, same
 /// announce-before-deleting rule.
+///
+/// Returns also how many files it left because they are outside the location.
 async fn delete_now_unreachable(
     table_ref: &TableRef,
     updated: &Table,
@@ -229,11 +243,12 @@ async fn delete_now_unreachable(
     ctx: OperationContext<'_>,
     ceiling: usize,
     concurrency: usize,
-) -> Result<Deletion> {
+) -> Result<(Deletion, usize)> {
     let after = reachability::compute(updated, concurrency).await?;
     let location = updated.metadata().location();
 
     let mut doomed: Vec<Doomed> = Vec::new();
+    let mut outside = 0;
     // `metadata_json` is deliberately absent. Expiring snapshots does not drop
     // entries from the metadata log — `write.metadata.previous-versions-max`
     // does, on the catalog's own schedule — so a `metadata.json` that leaves
@@ -261,13 +276,17 @@ async fn delete_now_unreachable(
                 file = %path,
                 "file is outside the table location and will not be deleted"
             );
+            outside += 1;
             continue;
         }
-        doomed.push(Doomed { path, bytes });
+        doomed.push(Doomed {
+            path: before.as_recorded(&path).to_string(),
+            bytes,
+        });
     }
 
     if doomed.is_empty() {
-        return Ok(Deletion::default());
+        return Ok((Deletion::default(), outside));
     }
 
     // Deterministic order so an audit record of a partial deletion can be read
@@ -287,9 +306,9 @@ async fn delete_now_unreachable(
     }
 
     let mut deletion =
-        announce_and_delete(updated.file_io(), observer, ctx, &doomed, concurrency).await;
+        announce_and_delete(updated.file_io(), observer, ctx, &doomed, concurrency).await?;
     deletion.withheld = withheld;
-    Ok(deletion)
+    Ok((deletion, outside))
 }
 
 #[cfg(test)]

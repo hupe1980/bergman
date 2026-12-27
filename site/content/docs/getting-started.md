@@ -1,10 +1,11 @@
 +++
 title = "Getting started"
-description = "Install Bergman, point it at a catalog, and read what is wrong with your tables — before it writes anything."
+description = "Install Bergman, connect it to an Iceberg REST catalog, and see which tables need compaction or snapshot expiration before anything is written."
 weight = 1
-+++
-The first two commands read only.
 
+[extra]
+seo_title = "Get started with Iceberg table maintenance in Rust"
++++
 ## Install
 
 ```bash
@@ -142,7 +143,8 @@ bergman run --only remove-orphans,expire-snapshots
 Any subset is safe: per-table order is preserved.
 
 > [!NOTE]
-> `bergman run` exits `2` when any operation failed or was refused.
+> `bergman run` exits `2` when an operation failed or was refused, or a table could
+> not be examined.
 
 ## What is on by default
 

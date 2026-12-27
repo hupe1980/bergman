@@ -211,11 +211,9 @@ jobs:
     needs: [publish]
     if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
     steps:
-      # Only the binary tarballs — the same filter as the image job, and for a
-      # reason this job learned the hard way: downloading everything meant
-      # fetching the `.dockerbuild` build record too, and a release failed when
-      # that unrelated artifact would not download. A job should depend on the
-      # artifacts it uses and no others.
+      # Only the binary tarballs — the same filter as the image job. An
+      # unfiltered download would also fetch the `.dockerbuild` build record, and
+      # fail the release if that one did.
       - uses: actions/download-artifact@v4
         with:
           pattern: bergman-*

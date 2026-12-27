@@ -2,26 +2,23 @@
 //!
 //! Assembled from upstream's public writers; see [`super`] for why delivery is
 //! separate. The output is a `replace` snapshot — the same rows, in different
-//! files — and four invariants govern it, each of which loses or corrupts data
-//! when broken:
+//! files. Five invariants govern it, and breaking one loses or corrupts data:
 //!
-//! 1. **Every live file not being removed is carried forward.** A manifest set
-//!    that omits one silently deletes those rows.
+//! 1. **Every live file not being removed is carried forward.**
 //! 2. **A carried-forward file keeps its own sequence number and snapshot id.**
-//!    Stamping this snapshot's numbers on an untouched file would make it look
-//!    newer than the delete files that apply to it, resurrecting deleted rows.
-//!    Files this snapshot genuinely *adds* are different: they take the new
-//!    sequence number, which is what retires the deletes already applied to
-//!    their contents.
+//!    Stamping this snapshot's numbers on it would make it look newer than the
+//!    delete files that apply to it, resurrecting deleted rows. Files this
+//!    snapshot *adds* take the new number, which retires the deletes already
+//!    applied to their contents.
 //! 3. **A manifest is written under the partition spec it was written under.**
-//!    A manifest carries exactly one `partition_spec_id`, and every entry's
-//!    partition tuple is meaningless against any other spec. Rewriting an old
-//!    manifest under the table's *current* spec re-interprets every tuple in
-//!    it, which mis-prunes files at query time.
-//! 4. **A branch's retention survives a commit that moves it.** The REST
-//!    protocol's `set-snapshot-ref` replaces the whole reference, so a commit
-//!    that names no retention silently erases what the table's owner
-//!    configured.
+//!    An entry's partition tuple is meaningless against any other spec, and
+//!    re-interpreting it mis-prunes files at query time.
+//! 4. **A branch's retention survives a commit that moves it.** REST's
+//!    `set-snapshot-ref` replaces the whole reference, so naming no retention
+//!    erases what the table's owner configured.
+//! 5. **A v3 row keeps its lineage.** An added v3 data file must carry it as
+//!    physical columns, and the snapshot claims exactly the row range its
+//!    manifest list assigned.
 
 use std::collections::{HashMap, HashSet};
 
@@ -254,7 +251,6 @@ impl<'a> SnapshotProducer<'a> {
         // metadata directory for the orphan scanner to clean up.
         self.check_readable()?;
         self.check_lineage(&rewrite.added)?;
-        self.check_schema_history(rewrite)?;
 
         let metadata = self.table.metadata();
         let ident = self.table.identifier().to_string();
@@ -315,28 +311,19 @@ impl<'a> SnapshotProducer<'a> {
 
     /// Which live delete files apply to no data file any more.
     ///
-    /// A delete file becomes dangling when every data file it applied to has
-    /// been rewritten away — which is exactly what happens to a delete file a
-    /// rewrite could not retire because it was shared, once the other files it
-    /// covered are rewritten too. Nothing else ever removes them, and every scan
-    /// still opens each one.
+    /// A shared delete file a rewrite could not retire becomes dangling once the
+    /// other files it covered are rewritten too. Nothing else removes it, and
+    /// every scan still opens it.
     ///
-    /// Removing one that is *not* dangling resurrects every row it was hiding,
-    /// so the question is answered **two independent ways and both must agree**:
+    /// Removing one that is *not* dangling resurrects rows, so **two independent
+    /// derivations must agree**:
     ///
     /// 1. `still_applied` — the delete files upstream's scan associated with a
-    ///    live data file. Exactly the relation a reader will use, but it is one
-    ///    library's index, and deleting on the strength of it alone is one bug
-    ///    away from data loss.
-    /// 2. The sequence-number argument, computed here from the manifests. A
-    ///    delete file applies only when the numbers stand in the right order —
-    ///    strictly greater for an equality delete, greater-or-equal for a
-    ///    positional one — so one below every live data file's number *in its
-    ///    partition* can apply to nothing. This is Java's
-    ///    `RemoveDanglingDeletes` rule, reached from the other side.
-    ///
-    /// It costs one pass over entries already in memory, and buys that the
-    /// dangerous half of this operation needs two derivations wrong at once.
+    ///    live data file.
+    /// 2. The sequence numbers, from the manifests. A delete applies only when its
+    ///    number is strictly greater (equality) or greater-or-equal (positional),
+    ///    so one below every live data file's number *in its partition* applies to
+    ///    nothing. This is Java's `RemoveDanglingDeletes` rule.
     pub async fn dangling_delete_files(
         &self,
         still_applied: &HashSet<String>,
@@ -393,7 +380,12 @@ impl<'a> SnapshotProducer<'a> {
             .filter(|(_, entry)| entry.data_file().file_format() != DataFileFormat::Puffin)
             .filter(|(_, entry)| !still_applied.contains(&normalize(entry.file_path())))
             .filter(|(spec_id, entry)| {
-                is_dead_by_sequence(*spec_id, entry, &lowest, lowest_anywhere)
+                let whole_table = self
+                    .table
+                    .metadata()
+                    .partition_spec_by_id(*spec_id)
+                    .is_none_or(|spec| spec.is_unpartitioned());
+                is_dead_by_sequence(*spec_id, whole_table, entry, &lowest, lowest_anywhere)
             })
             .map(|(_, entry)| FileRef::of_entry(entry))
             .collect();
@@ -425,15 +417,19 @@ impl<'a> SnapshotProducer<'a> {
         self.snapshot_id
     }
 
-    /// Refuse a table whose manifests Bergman cannot read: one declaring an
-    /// encryption key.
+    /// Refuse a table whose manifests Bergman cannot read, or cannot read back
+    /// whole.
     ///
-    /// The planner and the operation ask the same question
-    /// ([`crate::health::unreadable_reason`]); an embedder can reach the
+    /// The planner and the operation ask the same questions
+    /// ([`crate::health::unreadable_reason`],
+    /// [`crate::health::misread_partitions`]); an embedder can reach the
     /// producer without either, and would otherwise fail three layers down on
     /// a manifest it cannot decrypt, with no word about why.
     fn check_readable(&self) -> Result<()> {
-        match crate::health::unreadable_reason(self.table.metadata()) {
+        let metadata = self.table.metadata();
+        match crate::health::unreadable_reason(metadata)
+            .or_else(|| crate::health::misread_partitions(metadata))
+        {
             None => Ok(()),
             Some(reason) => Err(Error::refused(
                 "rewrite",
@@ -485,25 +481,6 @@ impl<'a> SnapshotProducer<'a> {
         }
     }
 
-    /// Refuse to replace data files when the table's schema history says they
-    /// may have been read back wrong ([`crate::health::schema_hazard`]).
-    ///
-    /// Only for a rewrite that both removes and adds: an append read nothing,
-    /// and a removal alone writes nothing back.
-    fn check_schema_history(&self, rewrite: &RewriteFiles) -> Result<()> {
-        if rewrite.removed.is_empty() || rewrite.added.is_empty() {
-            return Ok(());
-        }
-        match crate::health::schema_hazard(self.table.metadata()) {
-            None => Ok(()),
-            Some(hazard) => Err(Error::refused(
-                "rewrite",
-                self.table.identifier().to_string(),
-                hazard,
-            )),
-        }
-    }
-
     /// Turn a finished manifest set into the commit that installs it.
     ///
     /// Both maintenance operations that replace files end here: compaction
@@ -514,10 +491,13 @@ impl<'a> SnapshotProducer<'a> {
         &self,
         parent: Option<&iceberg::spec::SnapshotRef>,
         manifests: Vec<ManifestFile>,
-        summary: Summary,
+        mut summary: Summary,
     ) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>)> {
         let parent_id = parent.map(|p| p.snapshot_id());
         let metadata = self.table.metadata();
+        summary
+            .additional_properties
+            .extend(writer_progress(metadata, parent));
 
         // Bergman commits on `main` and asserts `main` has not moved. If the
         // table's current snapshot is not `main`'s head, that assertion is
@@ -943,6 +923,51 @@ impl<'a> SnapshotProducer<'a> {
     }
 }
 
+/// What streaming writers left in the snapshots behind `parent` to find out,
+/// after a restart, which of their commits landed.
+///
+/// Flink's sink and the Kafka Connect sink keep their progress nowhere but in
+/// the summary of their last snapshot, and look for it by walking back from the
+/// head. Maintenance puts snapshots of its own in front of it and then expires
+/// what is behind them, so a writer that was idle meanwhile would find nothing
+/// and commit the same data again. Repeating the nearest entry on every snapshot
+/// Bergman adds keeps it findable, and since the walk stops at the nearest one,
+/// no writer gets another answer than it would have got without Bergman.
+///
+/// A summary has room for one Flink job. Where several write to one branch, the
+/// one that committed last is kept.
+fn writer_progress(
+    metadata: &iceberg::spec::TableMetadata,
+    parent: Option<&iceberg::spec::SnapshotRef>,
+) -> HashMap<String, String> {
+    const FLINK_CHECKPOINT: &str = "flink.max-committed-checkpoint-id";
+    const FLINK: [&str; 3] = [FLINK_CHECKPOINT, "flink.job-id", "flink.operator-id"];
+    const KAFKA_OFFSETS: &str = "kafka.connect.offsets.";
+
+    let mut found: HashMap<String, String> = HashMap::new();
+    let mut next = parent.cloned();
+    while let Some(snapshot) = next {
+        let summary = &snapshot.summary().additional_properties;
+        if !found.contains_key(FLINK_CHECKPOINT) && summary.contains_key(FLINK_CHECKPOINT) {
+            for key in FLINK {
+                if let Some(value) = summary.get(key) {
+                    found.insert(key.into(), value.clone());
+                }
+            }
+        }
+        for (key, value) in summary {
+            if key.starts_with(KAFKA_OFFSETS) && !found.contains_key(key) {
+                found.insert(key.clone(), value.clone());
+            }
+        }
+        next = snapshot
+            .parent_snapshot_id()
+            .and_then(|id| metadata.snapshot_by_id(id))
+            .cloned();
+    }
+    found
+}
+
 /// Whether a delete file's own sequence number proves it applies to nothing.
 ///
 /// The second of the two derivations [`SnapshotProducer::dangling_delete_files`]
@@ -955,6 +980,7 @@ impl<'a> SnapshotProducer<'a> {
 /// removal's "unknown age means young".
 fn is_dead_by_sequence(
     spec_id: i32,
+    whole_table: bool,
     entry: &ManifestEntry,
     lowest: &HashMap<(i32, iceberg::spec::Struct), i64>,
     lowest_anywhere: Option<i64>,
@@ -965,14 +991,12 @@ fn is_dead_by_sequence(
     let file = entry.data_file();
 
     // "Equality delete files stored with an unpartitioned spec are applied as
-    // global deletes" — so an empty partition tuple means the file reaches
-    // every data file in the table, and the comparison has to be against the
-    // whole table's lowest rather than one partition's. Comparing it against
-    // one partition's would call it dead while it was still hiding rows in
-    // another.
-    let floor = if file.content_type() == DataContentType::EqualityDeletes
-        && file.partition().fields().is_empty()
-    {
+    // global deletes" — so `whole_table`, which is the spec's own answer and
+    // true for one whose every field is void, means the comparison is against
+    // the whole table's lowest rather than one partition's. Comparing it
+    // against one partition's would call it dead while it was still hiding rows
+    // in another.
+    let floor = if whole_table && file.content_type() == DataContentType::EqualityDeletes {
         lowest_anywhere
     } else {
         lowest.get(&(spec_id, file.partition().clone())).copied()
@@ -1139,6 +1163,7 @@ mod tests {
             assert!(
                 is_dead_by_sequence(
                     0,
+                    false,
                     &delete_entry(content, 4, partitioned(1)),
                     &lowest,
                     Some(10)
@@ -1148,6 +1173,7 @@ mod tests {
             assert!(
                 !is_dead_by_sequence(
                     0,
+                    false,
                     &delete_entry(content, 12, partitioned(1)),
                     &lowest,
                     Some(10)
@@ -1168,6 +1194,7 @@ mod tests {
         assert!(
             is_dead_by_sequence(
                 0,
+                false,
                 &delete_entry(DataContentType::EqualityDeletes, 10, partitioned(1)),
                 &lowest,
                 Some(10)
@@ -1177,6 +1204,7 @@ mod tests {
         assert!(
             !is_dead_by_sequence(
                 0,
+                false,
                 &delete_entry(DataContentType::PositionDeletes, 10, partitioned(1)),
                 &lowest,
                 Some(10)
@@ -1191,6 +1219,7 @@ mod tests {
         // the case the whole operation exists for.
         assert!(is_dead_by_sequence(
             0,
+            false,
             &delete_entry(DataContentType::EqualityDeletes, 7, partitioned(1)),
             &HashMap::new(),
             None,
@@ -1212,13 +1241,20 @@ mod tests {
         let lowest = HashMap::from([((0, iceberg::spec::Struct::empty()), 20i64)]);
 
         assert!(
-            !is_dead_by_sequence(0, &global, &lowest, Some(3)),
+            !is_dead_by_sequence(0, true, &global, &lowest, Some(3)),
             "...but somewhere in the table a data file at 3 is still covered"
         );
         assert!(
-            is_dead_by_sequence(0, &global, &lowest, Some(9)),
+            is_dead_by_sequence(0, true, &global, &lowest, Some(9)),
             "with the whole table newer than the delete, it reaches nothing"
         );
+
+        // A spec whose every field is void is unpartitioned too, and its
+        // tuples are not empty.
+        let void = iceberg::spec::Struct::from_iter([None]);
+        let global = delete_entry(DataContentType::EqualityDeletes, 7, void.clone());
+        let lowest = HashMap::from([((0, void), 20i64)]);
+        assert!(!is_dead_by_sequence(0, true, &global, &lowest, Some(3)));
     }
 
     #[test]
@@ -1228,7 +1264,13 @@ mod tests {
         // modification time, for the same reason.
         let mut entry = delete_entry(DataContentType::EqualityDeletes, 1, partitioned(1));
         entry.sequence_number = None;
-        assert!(!is_dead_by_sequence(0, &entry, &HashMap::new(), None));
+        assert!(!is_dead_by_sequence(
+            0,
+            false,
+            &entry,
+            &HashMap::new(),
+            None
+        ));
     }
 
     #[test]

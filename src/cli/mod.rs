@@ -168,7 +168,8 @@ enum Command {
     /// deployments should use it. The daemon is for a long-lived process that
     /// follows the schedules rules declare.
     Daemon {
-        /// How often to run for tables whose rule declares no `schedule`.
+        /// How often to evaluate tables with no `schedule` of their own or from
+        /// `[defaults]`.
         #[arg(long, default_value = "1h", value_parser = parse_duration)]
         interval: std::time::Duration,
 
@@ -298,7 +299,7 @@ pub async fn main() -> Result<()> {
         Command::Inspect { table } => {
             let health = match table {
                 Some(pattern) => bergman.inspect_matching(&pattern).await?,
-                None => bergman.inspect().await?,
+                None => bergman.inspect().await,
             };
             render::inspect(&health, cli.format)
         }
@@ -444,9 +445,8 @@ pub async fn main() -> Result<()> {
         }
 
         Command::Policy(PolicyCommand::Explain { table }) => {
-            let table = parse_table_ref(&table)?;
-            let decision = bergman.explain(&table).await?;
-            render::explain(&table, &decision, cli.format)
+            let explanation = bergman.explain(&parse_table_ref(&table)?).await?;
+            render::explain(&explanation, cli.format)
         }
 
         Command::Policy(PolicyCommand::Match) => {

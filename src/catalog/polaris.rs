@@ -44,16 +44,16 @@ struct Page {
 
 impl PolarisPolicies {
     /// A reader for the catalog at `uri`, whose `/v1/config` named `prefix`.
-    pub fn new(uri: &str, prefix: &str, tokens: Arc<TokenSource>) -> Result<Self> {
-        Ok(Self {
-            client: crate::commit::http_client()?,
+    pub fn new(client: reqwest::Client, uri: &str, prefix: &str, tokens: Arc<TokenSource>) -> Self {
+        Self {
+            client,
             endpoint: format!(
                 "{}/polaris/v1/{}/applicable-policies",
                 uri.trim_end_matches('/'),
                 crate::commit::rest::encode_path_segment(prefix)
             ),
             tokens,
-        })
+        }
     }
 
     /// The maintenance policy in force for one table.

@@ -40,6 +40,15 @@ async fn rewrite(
     fixture: &TestTable,
     settings: &bergman::policy::EffectiveManifests,
 ) -> OperationResult {
+    try_rewrite(fixture, settings)
+        .await
+        .expect("manifest rewrite runs")
+}
+
+async fn try_rewrite(
+    fixture: &TestTable,
+    settings: &bergman::policy::EffectiveManifests,
+) -> bergman::Result<OperationResult> {
     let table = fixture.table();
     let table_ref = TableRef::new("prod", ["db"], "events");
 
@@ -58,9 +67,7 @@ async fn rewrite(
         },
     );
 
-    manifests::run(&env, settings)
-        .await
-        .expect("manifest rewrite runs")
+    manifests::run(&env, settings).await
 }
 
 /// Append each file in its own snapshot, so the table accumulates manifests.
@@ -227,5 +234,180 @@ async fn the_rewritten_table_is_still_readable_after_more_writes() {
             (3, "c".to_string()),
             (4, "d".to_string()),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_commit_whose_answer_was_lost_is_looked_up_rather_than_guessed() {
+    // Both halves see the same 504. Only the table can say which happened.
+    for applied in [true, false] {
+        let fixture = TestTable::new().unwrap();
+        append_separately(&fixture, &[&[(1, "a")], &[(2, "b")], &[(3, "c")]]).await;
+        let attempts = fixture.committer.attempt_count();
+        *fixture.committer.lose_next_answer.lock().unwrap() = Some(applied);
+
+        let result = try_rewrite(&fixture, &manifest_policy(EAGER)).await;
+        if applied {
+            assert!(
+                matches!(result, Ok(OperationResult::Succeeded { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(bergman::Error::CommitUnknown { .. })),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            fixture.committer.attempt_count(),
+            attempts + 1,
+            "an unanswered commit is never sent again"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_partition_name_avro_cannot_carry_stops_the_rewrite() {
+    use iceberg::spec::Transform;
+
+    for (name, refused) in [("id_part", false), ("id.part", true)] {
+        let fixture = TestTable::partitioned_as(name, Transform::Identity).unwrap();
+        let result = try_rewrite(&fixture, &manifest_policy(EAGER)).await;
+        assert_eq!(
+            matches!(result, Err(bergman::Error::Refused { .. })),
+            refused,
+            "{name}: {result:?}"
+        );
+
+        // The producer asks for itself, for a caller that skips the operation.
+        let table = fixture.table();
+        let retention = bergman::commit::BranchRetention::load(&table)
+            .await
+            .unwrap();
+        let produced = bergman::commit::SnapshotProducer::new(&table, retention)
+            .rewrite_files(&Default::default())
+            .await;
+        assert_eq!(produced.is_err(), refused, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn deletes_under_an_all_void_spec_are_noticed_once_another_spec_exists() {
+    use bergman::commit::TableCommitter;
+    use iceberg::spec::{Transform, UnboundPartitionSpec};
+
+    let fixture = TestTable::partitioned_as("id_void", Transform::Void).unwrap();
+    let missed = async || {
+        bergman::health::missed_deletes(&fixture.table())
+            .await
+            .unwrap()
+    };
+
+    let delete = fixture.write_equality_delete(&[1]).await.unwrap();
+    fixture.append_deletes(vec![delete]).await.unwrap();
+    // One spec only: every file is under it, and the delete is applied.
+    assert_eq!(missed().await, None);
+
+    let spec = UnboundPartitionSpec::builder()
+        .add_partition_field(1, "id", Transform::Identity)
+        .unwrap()
+        .build();
+    fixture
+        .committer
+        .commit(
+            &fixture.ident,
+            vec![],
+            vec![
+                iceberg::TableUpdate::AddSpec { spec },
+                iceberg::TableUpdate::SetDefaultSpec { spec_id: -1 },
+            ],
+            common::fixture_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(missed().await.is_some());
+}
+
+/// Append the way a streaming sink does: with its progress in the summary.
+async fn append_as_a_sink(fixture: &TestTable, row: i32, progress: &[(&str, &str)]) {
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+
+    let file = fixture.write_data_file(&[(row, "streamed")]).await.unwrap();
+    let transaction = Transaction::new(&fixture.table());
+    transaction
+        .fast_append()
+        .add_data_files(vec![file])
+        .set_snapshot_properties(
+            progress
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+        .apply(transaction)
+        .unwrap()
+        .commit(fixture.catalog().as_ref())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_sink_still_finds_its_last_commit_behind_maintenance() {
+    const OFFSETS: &str = "kafka.connect.offsets.control.group";
+    let fixture = TestTable::new().unwrap();
+    append_as_a_sink(&fixture, 1, &[(OFFSETS, "{\"0\":7}")]).await;
+    append_as_a_sink(
+        &fixture,
+        2,
+        &[
+            ("flink.job-id", "old"),
+            ("flink.max-committed-checkpoint-id", "3"),
+        ],
+    )
+    .await;
+    append_as_a_sink(
+        &fixture,
+        3,
+        &[
+            ("flink.job-id", "new"),
+            ("flink.operator-id", "sink"),
+            ("flink.max-committed-checkpoint-id", "41"),
+        ],
+    )
+    .await;
+    // Somebody else's commit in between carries nothing.
+    append_separately(&fixture, &[&[(4, "batch")]]).await;
+
+    let result = rewrite(&fixture, &manifest_policy(EAGER)).await;
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "got {result:?}"
+    );
+
+    let table = fixture.table();
+    let head = table.metadata().current_snapshot().unwrap();
+    let summary = &head.summary().additional_properties;
+    let says = |key: &str| summary.get(key).map(String::as_str);
+    assert_eq!(says("flink.max-committed-checkpoint-id"), Some("41"));
+    assert_eq!(says("flink.job-id"), Some("new"));
+    assert_eq!(says("flink.operator-id"), Some("sink"));
+    assert_eq!(says(OFFSETS), Some("{\"0\":7}"));
+}
+
+#[tokio::test]
+async fn a_table_no_sink_writes_gets_no_progress_of_one() {
+    let fixture = TestTable::new().unwrap();
+    append_separately(&fixture, &[&[(1, "a")], &[(2, "b")], &[(3, "c")]]).await;
+    rewrite(&fixture, &manifest_policy(EAGER)).await;
+
+    let table = fixture.table();
+    let head = table.metadata().current_snapshot().unwrap();
+    assert!(
+        !head
+            .summary()
+            .additional_properties
+            .keys()
+            .any(|key| key.starts_with("flink.") || key.starts_with("kafka.")),
+        "{:?}",
+        head.summary()
     );
 }

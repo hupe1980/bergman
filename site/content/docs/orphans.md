@@ -1,13 +1,15 @@
 +++
 title = "Orphan files"
-description = "The one operation that can destroy a healthy table, and the eight independent checks standing in front of it."
+description = "How to remove orphan files from Apache Iceberg tables safely, and the ten checks every file passes before Bergman deletes it."
 weight = 7
+
+[extra]
+seo_title = "Remove Apache Iceberg orphan files safely"
 +++
 An orphan is a file under a table's location that no retained metadata
 references — left by failed writes, abandoned commits, or expiration that did
 not reclaim its files. Removing them is the most dangerous thing Bergman does:
-a reachable set missing one live file destroys a table, and object storage has
-no undo. This page is the safety model.
+deleting one live file breaks a table, and object storage has no undo.
 
 ## Enable it deliberately, twice
 
@@ -22,9 +24,9 @@ older_than = "7d"
 
 `enabled` alone gets you a **report**. Deleting takes a second opt-in.
 
-## The eight checks
+## The ten checks
 
-Every candidate passes all eight before it is deleted.
+Every candidate passes all ten before it is deleted.
 
 ### 1. Dry run by default
 
@@ -87,10 +89,10 @@ removal.
 It is checked two ways. The first consults the locations of tables Bergman has
 examined this cycle, and can refuse before listing — but misses tables that are
 unmatched, skipped, out of `--table` scope or failed to load. The second, which
-has to hold, reads the listing itself: a `metadata/….metadata.json` found at
-`<location>/<anything>/metadata/…` belongs to another table rooted at
-`<location>/<anything>`. It keys on the metadata document, not a directory
-name, so a data directory called `metadata` does not trip it.
+has to hold, reads the listing itself: a `….metadata.json` anywhere below the
+location, but outside the table's own metadata directory, belongs to another
+table. It keys on the metadata document, not a directory name, so a data
+directory called `metadata` does not trip it.
 
 ### 6. Re-verification before deleting
 
@@ -123,7 +125,7 @@ the ceiling, write the audit record, delete.
 ### 8. The listing and the metadata must agree that a file exists
 
 If a listing returns objects and **not one** is a file the metadata references,
-checks 1–7 would pass every one of them — yet they are almost certainly live,
+the checks above would pass every one of them — yet they are almost certainly live,
 and something points at the wrong place: a changed `location`, a bucket alias,
 a credential scoped to a subdirectory. A healthy table's own metadata files are
 under its location, so zero overlap is refused:
@@ -136,7 +138,26 @@ under its location, so zero overlap is refused:
 
 The fix is always configuration.
 
-## Two refusals
+### 9. Hidden paths are not this table's
+
+A file or directory whose name starts with `_` or `.` below the location is
+skipped, as Iceberg's own orphan removal does: Spark's `_temporary`, Flink's
+in-progress files and Hive's staging directories are live work no metadata names
+yet. A partition directory whose field name begins with an underscore
+(`_region=eu`) is not hidden.
+
+### 10. A file recorded under another bucket stops the scan
+
+If the metadata names a file by the same key but in a different bucket or under
+a different scheme than the listing, one object may be known by two names, and
+the listed one would look unreferenced. Nothing is deleted. `s3`, `s3a` and
+`s3n` count as one scheme.
+
+## Three refusals
+
+**A table that sets `gc.enabled = false`** — its files may belong to another
+table too, a clone or a snapshot made for a migration. Neither orphan removal nor
+snapshot expiration runs on it.
 
 **A table with a current snapshot but no reachable files** — more likely a
 metadata read gone wrong than a table that is all garbage:
@@ -188,7 +209,8 @@ persisted; a restart costs one extra listing.
 ## The audit trail
 
 The complete deletion list is written **before the first delete**, so a crash
-mid-deletion leaves a record of what was about to go:
+mid-deletion leaves a record of what was about to go. If the record cannot be
+written, nothing is deleted:
 
 ```bash
 bergman run --audit-log /var/log/bergman.jsonl

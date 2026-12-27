@@ -113,8 +113,15 @@ forever and looks fine.
   snapshot, so a scan still plans under the older schema, and the Parquet writer
   pairs columns by position and type. Two columns of one type then swap values
   and no count notices. `plan_all` puts every task under the current schema,
-  `writer::check_columns` compares field ids before a row is written, and
-  `health::schema_hazard` names the changes upstream's reader still gets wrong.
+  the scan projects `_file` so that upstream resolves columns by field id rather
+  than by name, and `writer::check_columns` compares field ids before a row is
+  written.
+- **A column the reader cannot convert comes back as null, not as an error.**
+  Upstream reads a type it does not promote, or a nested column in a file without
+  field ids, as absent, and a rewrite makes that permanent.
+  `ops::compact::source` asks each input file's own footer and leaves out, by
+  name, a file that would be misread. Metadata cannot answer it: an imported file
+  was never written under any schema the table lists.
 - **A column bound may be loose and never narrow.** Readers prune on it, so a
   bound that excludes a value hides its row. Statistics are written untruncated
   and `compact::manifest_entry` shortens them, rounding an upper bound up.
@@ -150,8 +157,13 @@ Currently refused: **encrypted tables** (manifests and manifest lists are
 encrypted and unreadable — though snapshot expiration still runs, because it
 needs no manifest; decrypting needs a key-management client, and choosing one is
 a key-custody decision that has not been made), **anything but Parquet**,
-**cross-spec rewrites**, **a schema history upstream misreads** (compaction
-only), and **any branch but `main`**. Format v3 is maintained,
+**cross-spec rewrites**, **a data file whose columns upstream would misread**
+(that file only; the rest of the table is compacted), **partition names Avro
+cannot carry** and **equality deletes under an all-`void` spec** (upstream drops
+or misapplies them), **expiring or deleting anything where the table says
+`gc.enabled = false`**, **retention Bergman cannot parse** (from the table or from
+a Polaris policy: the operation is off, never run with a default), and **any
+branch but `main`**. Format v3 is maintained,
 and its one refusal is precise rather than blanket: the snapshot producer
 refuses, by name, an added data file in a v3 rewrite that lacks the `_row_id`
 and `_last_updated_sequence_number` columns, so a library caller cannot commit a
@@ -170,8 +182,7 @@ test passes.
 - **A guard that prevents something is tested as a pair against one fixture**: a
   control that removes the hazard and asserts the action happens, and a guarded
   case that restores it and asserts it does not. A guarded-only test passes just
-  as happily when the action was never reachable — writing these pairs for orphan
-  removal is what found the missing eighth check.
+  as happily when the action was never reachable.
 - **The fixture must be the production constructor.** The physical-plan assertion
   that keeps the equality-delete anti-join a *hash* join once built a default
   `SessionContext`, which shares neither the memory pool nor the

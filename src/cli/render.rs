@@ -3,9 +3,9 @@
 use comfy_table::{Cell, Table, presets};
 
 use crate::cli::{Format, plural};
+use crate::engine::PolicyExplanation;
 use crate::error::Result;
-use crate::health::TableHealth;
-use crate::plan::{MaintenancePlan, OperationResult, RunReport, TableWhy};
+use crate::plan::{Inspection, MaintenancePlan, OperationResult, RunReport, TableWhy, Unexamined};
 use crate::policy::{Decision, TableRef};
 use crate::util::{human_bytes, human_duration};
 
@@ -18,17 +18,19 @@ fn table() -> Table {
 }
 
 /// Render `bergman inspect`.
-pub fn inspect(health: &[TableHealth], format: Format) -> Result<()> {
+pub fn inspect(inspection: &Inspection, format: Format) -> Result<()> {
     if format == Format::Json {
         println!(
             "{}",
-            serde_json::to_string_pretty(health).unwrap_or_default()
+            serde_json::to_string_pretty(inspection).unwrap_or_default()
         );
         return Ok(());
     }
 
+    let health = &inspection.tables;
     if health.is_empty() {
         println!("No tables matched.");
+        print!("{}", unexamined_text(&inspection.unexamined));
         return Ok(());
     }
 
@@ -101,7 +103,16 @@ pub fn inspect(health: &[TableHealth], format: Format) -> Result<()> {
     }
 
     println!("{t}");
+    print!("{}", unexamined_text(&inspection.unexamined));
     Ok(())
+}
+
+/// One line for each thing that could not be examined.
+fn unexamined_text(unexamined: &[Unexamined]) -> String {
+    unexamined
+        .iter()
+        .map(|u| format!("  [XX] {u} could not be examined: {}\n", u.error))
+        .collect()
 }
 
 /// Render `bergman plan`.
@@ -121,6 +132,7 @@ pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
             plural(plan.uneventful.len(), "table")
         );
         print!("{}", uneventful_text(plan));
+        print!("{}", unexamined_text(&plan.unexamined));
         return Ok(());
     }
 
@@ -170,6 +182,7 @@ pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
         human_bytes(plan.total_input_bytes()),
     );
     print!("{}", uneventful_text(plan));
+    print!("{}", unexamined_text(&plan.unexamined));
     Ok(())
 }
 
@@ -182,9 +195,6 @@ fn uneventful_text(plan: &MaintenancePlan) -> String {
     let mut out = String::new();
     for u in &plan.uneventful {
         let _ = match &u.reason {
-            UneventfulReason::Failed { error } => {
-                writeln!(out, "  {} could not be examined: {error}", u.table)
-            }
             UneventfulReason::Settling => writeln!(
                 out,
                 "  {} is due and still being written; see `bergman why {}`",
@@ -289,21 +299,33 @@ pub fn report(report: &RunReport, format: Format) -> Result<()> {
         }
     }
 
+    if !report.unexamined.is_empty() {
+        print!("\n{}", unexamined_text(&report.unexamined));
+    }
+
     println!("\n{report}");
     Ok(())
 }
 
 /// Render `bergman policy explain`.
-pub fn explain(table: &TableRef, decision: &Decision, format: Format) -> Result<()> {
+pub fn explain(explanation: &PolicyExplanation, format: Format) -> Result<()> {
     if format == Format::Json {
         println!(
             "{}",
-            serde_json::to_string_pretty(decision).unwrap_or_default()
+            serde_json::to_string_pretty(explanation).unwrap_or_default()
         );
         return Ok(());
     }
 
-    match decision {
+    let table = &explanation.table;
+    if let Some(error) = &explanation.unread {
+        println!(
+            "note: {table} could not be read, so its own properties and any catalog policy \
+             are missing from this answer: {error}\n"
+        );
+    }
+
+    match &explanation.decision {
         Decision::Unmatched => {
             println!("{table}: no rule matches. Not maintained.");
         }
@@ -609,6 +631,10 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
         }
     }
 
+    if !s.unexamined.is_empty() {
+        let _ = write!(out, "\n{}", unexamined_text(&s.unexamined));
+    }
+
     let attention: Vec<_> = s.tables.iter().filter(|t| t.needs_attention()).collect();
     let noted: Vec<_> = s
         .tables
@@ -655,7 +681,7 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
     }
 
     out.push('\n');
-    if attention.is_empty() && s.last_cycle.as_ref().is_none_or(|c| c.error.is_none()) {
+    if !s.needs_attention() {
         out.push_str(if s.cycles == 0 {
             "No cycle has finished yet.\n"
         } else {
@@ -718,6 +744,7 @@ mod tests {
                 error: None,
                 deferred: vec![],
             }),
+            unexamined: vec![],
             tables: vec![
                 entry(
                     "a",
@@ -760,6 +787,7 @@ mod tests {
                 error: Some("catalog unreachable".into()),
                 deferred: vec![],
             }),
+            unexamined: vec![],
             tables: vec![],
         };
         let text = status_text(&status, at(8, 2));
@@ -820,6 +848,7 @@ mod tests {
             generated_at: at(9, 0),
             tables: vec![],
             deferred: vec![],
+            unexamined: vec![],
         };
         assert_eq!(uneventful_text(&plan(UneventfulReason::Healthy)), "");
         let text = uneventful_text(&plan(UneventfulReason::Settling));

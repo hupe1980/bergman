@@ -59,7 +59,9 @@ pub async fn analyze(
         files: FileHealth::default(),
         partitions: Vec::new(),
         unreadable,
-        schema_hazard: super::schema_hazard(metadata),
+        misread_partitions: super::misread_partitions(metadata),
+        missed_deletes: None,
+        gc_disabled: super::gc_disabled_reason(metadata),
     };
 
     // Asked before the manifest list is fetched, so an encrypted table costs
@@ -171,7 +173,9 @@ pub async fn analyze(
         files,
         partitions,
         unreadable: None,
-        schema_hazard: super::schema_hazard(metadata),
+        misread_partitions: super::misread_partitions(metadata),
+        missed_deletes: super::missed_deletes(table).await?,
+        gc_disabled: super::gc_disabled_reason(metadata),
     })
 }
 

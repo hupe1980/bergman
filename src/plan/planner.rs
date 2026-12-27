@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use crate::health::{Eligible, PartitionHealth, TableHealth};
 use crate::plan::{
     Estimate, Evidence, Explanation, Measure, Operation, OperationKind, TablePlan, TableWhy,
-    Verdict,
+    Target, Verdict,
 };
 use crate::policy::{EffectiveCompaction, EffectivePolicy, OrphanMode, Provenance, TableRef};
 use crate::util::{human_bytes, human_duration};
@@ -201,6 +201,22 @@ pub(crate) fn evaluate(
         manifests = plan_manifest_rewrite(health, policy);
         expire = plan_expiration(health, policy);
         orphans = plan_orphan_removal(health, policy, context, now);
+    }
+
+    // Said once, however many of the two operations it stops. A table with
+    // neither enabled was never going to delete anything.
+    if let Some(reason) = &health.gc_disabled
+        && (policy.snapshots.enabled.value || policy.orphans.enabled.value)
+    {
+        notes.push(format!(
+            "{reason}. Snapshot expiration and orphan removal are refused"
+        ));
+    }
+
+    if let Some(reason) = &policy.snapshots.unusable
+        && policy.snapshots.enabled.value
+    {
+        notes.push(format!("snapshot expiration is refused: {reason}"));
     }
 
     Evaluation {
@@ -418,8 +434,12 @@ fn plan_compaction(
         notes.push(reason.clone());
         return Finding::refused(reason);
     }
-    if let Some(hazard) = &health.schema_hazard {
-        let reason = format!("compaction is enabled but cannot run: {hazard}");
+    if let Some(reason) = health
+        .misread_partitions
+        .as_ref()
+        .or(health.missed_deletes.as_ref())
+    {
+        let reason = format!("compaction is enabled but cannot run: {reason}");
         notes.push(reason.clone());
         return Finding::refused(reason);
     }
@@ -455,20 +475,13 @@ fn plan_compaction(
             continue;
         }
 
-        // Output is written under the table's current spec, so a partition
-        // whose files were written under an older one cannot be rewritten: the
-        // commit would claim to replace files partitioned differently. The
-        // executor refuses these too; not planning them keeps the plan honest
-        // about what will happen — and counting them keeps it from being
-        // silent about a partition that will never be maintained.
+        // Output is written under the table's current spec, so a partition of an
+        // older one cannot be rewritten. The executor refuses these too; counting
+        // them here keeps the plan from being silent about them.
         //
-        // Asked *after* the triggers rather than before, because the note this
-        // produces is only worth an operator's attention when the partition
-        // would otherwise have been rewritten. A spec-evolved table's history
-        // is mostly old partitions that are perfectly healthy, and counting
-        // those would put a paragraph about mis-filed rows on every plan of
-        // every such table, every cycle — which is how a warning that matters
-        // stops being read.
+        // Asked *after* the triggers, because the note matters only when the
+        // partition would otherwise have been rewritten: a spec-evolved table's
+        // history is mostly old partitions that are perfectly healthy.
         if partition.key.spec_id != health.current_spec_id {
             superseded.push(judged);
             continue;
@@ -581,7 +594,12 @@ fn plan_compaction(
             // re-deciding against a table that has moved since.
             targets: triggered
                 .iter()
-                .map(|(j, _)| j.partition.key.clone())
+                .map(|(j, _)| Target {
+                    partition: j.partition.key.clone(),
+                    input_files: j.eligible.count,
+                    input_bytes: j.eligible.bytes,
+                    output_files: j.output_files,
+                })
                 .collect(),
             rewrite_all: context.rewrite_all,
             estimate: Estimate {
@@ -598,6 +616,9 @@ fn plan_manifest_rewrite(health: &TableHealth, policy: &EffectivePolicy) -> Find
     let settings = &policy.manifests;
     if !settings.rewrite.value {
         return Finding::disabled("manifests.rewrite", &settings.rewrite.from);
+    }
+    if let Some(reason) = &health.misread_partitions {
+        return Finding::refused(reason.clone());
     }
 
     let undersized = health.manifests.undersized_count;
@@ -646,6 +667,9 @@ fn plan_expiration(health: &TableHealth, policy: &EffectivePolicy) -> Finding {
     let settings = &policy.snapshots;
     if !settings.enabled.value {
         return Finding::disabled("snapshots.enabled", &settings.enabled.from);
+    }
+    if let Some(reason) = health.gc_disabled.as_ref().or(settings.unusable.as_ref()) {
+        return Finding::refused(reason.clone());
     }
 
     // Bergman does not compute which snapshots expire — upstream's
@@ -720,6 +744,9 @@ fn plan_orphan_removal(
     let settings = &policy.orphans;
     if !settings.enabled.value {
         return Finding::disabled("orphans.enabled", &settings.enabled.from);
+    }
+    if let Some(reason) = &health.gc_disabled {
+        return Finding::refused(reason.clone());
     }
 
     // The one operation that is scheduled rather than triggered. Every other
@@ -858,7 +885,9 @@ mod tests {
             files,
             partitions,
             unreadable: None,
-            schema_hazard: None,
+            misread_partitions: None,
+            missed_deletes: None,
+            gc_disabled: None,
         }
     }
 
@@ -1092,7 +1121,7 @@ mod tests {
         assert_eq!(
             op.targets
                 .iter()
-                .map(|k| k.value.as_str())
+                .map(|k| k.partition.value.as_str())
                 .collect::<Vec<_>>(),
             vec!["d=1"]
         );
@@ -1608,29 +1637,99 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_history_that_cannot_be_read_back_is_refused_where_the_same_files_are_not() {
-        let small = || {
-            health_with(
-                vec![partition("d=1", &[10; 10], 100, 0, 0)],
-                snapshots(1, Duration::from_secs(60)),
-            )
+    fn a_table_that_forbids_collection_keeps_its_history_and_its_files() {
+        let policy = effective(
+            r#"
+            [[rules]]
+            match = "prod.db.t"
+            [rules.snapshots]
+            max_age = "1h"
+            min_to_keep = 1
+            [rules.orphans]
+            enabled = true
+            mode = "delete"
+            "#,
+        );
+        let plan = |gc_disabled: Option<String>| {
+            let mut health = health_with(Vec::new(), snapshots(9, Duration::from_secs(86_400)));
+            health.gc_disabled = gc_disabled;
+            plan_table(&health, &policy, PlanContext::default(), Utc::now()).unwrap()
         };
-        let plan = |health: &TableHealth| {
-            plan_table(
-                health,
-                &effective(COMPACT_ON),
-                PlanContext::default(),
-                Utc::now(),
-            )
+
+        let kinds: Vec<_> = plan(None).operations.iter().map(|o| o.kind).collect();
+        assert_eq!(
+            kinds,
+            [OperationKind::ExpireSnapshots, OperationKind::RemoveOrphans]
+        );
+
+        let refused = plan(Some("gc.enabled is false".into()));
+        assert!(refused.operations.is_empty(), "{:?}", refused.operations);
+        assert_eq!(refused.notes.len(), 1, "{:?}", refused.notes);
+    }
+
+    #[test]
+    fn retention_the_table_misspelled_stops_expiration_unless_a_rule_decides() {
+        let config = |retention: &str| {
+            Config::from_toml(&format!(
+                "[[rules]]\nmatch = \"prod.db.t\"\n[rules.snapshots]\nenabled = true\n{retention}"
+            ))
             .unwrap()
         };
-        assert_eq!(plan(&small()).operations.len(), 1);
+        let plan = |age: &str, retention: &str| {
+            let properties = std::collections::HashMap::from([(
+                "history.expire.max-snapshot-age-ms".to_string(),
+                age.to_string(),
+            )]);
+            let policy = Policy::compile(&config(retention)).unwrap();
+            let Decision::Maintain(policy) = policy.decide(
+                &TableRef::new("prod", ["db"], "t"),
+                &TableFacts {
+                    properties,
+                    ..TableFacts::unknown()
+                },
+            ) else {
+                panic!("maintained");
+            };
+            let health = health_with(Vec::new(), snapshots(9, Duration::from_secs(86_400 * 30)));
+            plan_table(&health, &policy, PlanContext::default(), Utc::now()).unwrap()
+        };
 
-        let mut hazardous = small();
-        hazardous.schema_hazard = Some("a nested column changed shape".into());
-        let plan = plan(&hazardous);
-        assert!(plan.operations.is_empty());
-        assert!(plan.notes[0].contains("changed shape"), "{:?}", plan.notes);
+        // Readable, and older than it: expired.
+        assert_eq!(plan("3600000", "").operations.len(), 1);
+        // "90d" plainly means "keep it", and the default is five days.
+        let refused = plan("90d", "");
+        assert!(refused.operations.is_empty(), "{:?}", refused.operations);
+        assert!(refused.notes[0].contains("90d"), "{:?}", refused.notes);
+        // A rule that says how long makes the property irrelevant.
+        assert_eq!(plan("90d", "max_age = \"7d\"").operations.len(), 1);
+    }
+
+    #[test]
+    fn partition_values_that_read_back_as_null_are_not_written_back() {
+        let policy = effective(
+            r#"
+            [[rules]]
+            match = "prod.db.t"
+            [rules.compaction]
+            enabled = true
+            [rules.compaction.trigger]
+            min_file_age = "0s"
+            "#,
+        );
+        let plan = |misread: Option<&str>, missed: Option<&str>| {
+            let mut health = health_with(
+                vec![partition("d=1", &[1; 50], 50, 0, 0)],
+                snapshots(1, Duration::from_secs(60)),
+            );
+            health.misread_partitions = misread.map(Into::into);
+            health.missed_deletes = missed.map(Into::into);
+            plan_table(&health, &policy, PlanContext::default(), Utc::now()).unwrap()
+        };
+        assert_eq!(plan(None, None).operations.len(), 1);
+        for refused in [plan(Some("bad name"), None), plan(None, Some("void spec"))] {
+            assert!(refused.operations.is_empty());
+            assert_eq!(refused.notes.len(), 1, "{:?}", refused.notes);
+        }
     }
 
     #[test]
@@ -1653,7 +1752,7 @@ mod tests {
         let compact = &plan.operations[0];
         assert!(compact.rewrite_all);
         assert_eq!(compact.targets.len(), 1);
-        assert_eq!(compact.targets[0].value, "d=1");
+        assert_eq!(compact.targets[0].partition.value, "d=1");
         assert_eq!(compact.estimate.input_bytes, 4000);
     }
 }

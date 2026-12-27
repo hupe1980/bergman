@@ -61,21 +61,13 @@ const ABSENT: &str = "absent";
 
 /// Render a partition tuple to a stable, unambiguous string.
 ///
-/// The shape is Hive's and Iceberg's own — `region=eu/day=2026-01-15` — built
-/// from [`iceberg::spec::Transform::to_human_string`], so a `day` transform
-/// renders as a date rather than as the integer actually stored. That is what
-/// makes a plan line legible without Bergman modelling the spec's type system.
+/// The shape is Iceberg's own — `region=eu/day=2026-01-15` — built from
+/// [`iceberg::spec::Transform::to_human_string`].
 ///
-/// **Injective**, which is the property the whole type exists for: this string
-/// is compared for equality to decide which files are rewritten together, so
-/// two partitions that rendered alike would have their files merged and written
-/// out under one of the two partition values — filing every row of the other
-/// where it does not belong. Nothing fails; queries just start missing rows.
-///
-/// Upstream's own `PartitionSpec::partition_to_path` is not injective and does
-/// not try to be: it is for building a directory name a human reads. Two
-/// distinct failures have to be closed to get from there to here, and the
-/// escaping below closes both.
+/// **Injective**: the string decides which files are rewritten together, so two
+/// partitions that rendered alike would have every row of one filed under the
+/// other, with no error. Upstream's `PartitionSpec::partition_to_path` is not
+/// injective; the escaping below is what makes this one so.
 pub fn partition_path(spec: &PartitionSpec, schema: &Schema, data: &Struct) -> String {
     if spec.fields().is_empty() {
         return UNPARTITIONED.to_string();
@@ -117,22 +109,15 @@ pub fn partition_path(spec: &PartitionSpec, schema: &Schema, data: &Struct) -> S
 
 /// Make one rendered value unmistakable for anything else.
 ///
-/// Two ambiguities, each of which mis-files rows rather than merely printing
-/// oddly:
+/// Two ambiguities would mis-file rows:
 ///
-/// 1. **The field separator.** A string value containing `/` renders as two
-///    fields, so `region = "eu/day=2026-01-15"` produces exactly the key a
-///    different, real partition produces. `%` is encoded too, and *first*, so an
-///    escape introduced here cannot be mistaken for one already in the value.
-///
-/// 2. **The reserved tokens.** [`Transform::to_human_string`] renders a null
-///    value as `null` — and a string column holding those four characters
-///    renders identically. Same for `absent`. So a value coming out as a
-///    reserved token has its first byte percent-encoded, which no real value can
-///    produce: a genuine `%` has already become `%25`.
-///
-/// The result is injective and stays legible — the escape fires only for those
-/// two strings and for values containing `%` or `/`.
+/// 1. **The field separator.** `region = "eu/day=2026-01-15"` would produce the
+///    key of a different, real partition. `%` is encoded too, and *first*, so an
+///    escape introduced here cannot be mistaken for one in the value.
+/// 2. **The reserved tokens.** [`Transform::to_human_string`] renders a null as
+///    `null`, as it does a string holding those four characters; same for
+///    `absent`. A value rendering as a reserved token has its first byte
+///    percent-encoded, which no real value can produce.
 ///
 /// [`Transform::to_human_string`]: iceberg::spec::Transform::to_human_string
 fn escape(value: &str) -> String {

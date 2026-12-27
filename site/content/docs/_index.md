@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "How Bergman measures table health, resolves policy, plans maintenance, and decides — eight checks deep — whether a file may be deleted."
+description = "Guides and reference for Bergman: compact Apache Iceberg tables, expire snapshots, rewrite manifests and remove orphan files without Spark."
 sort_by = "weight"
 template = "docs-section.html"
 page_template = "docs-page.html"

@@ -80,7 +80,8 @@ async fn a_deletion_manifest_lists_every_file_and_keeps_its_context() {
             },
             &doomed,
         )
-        .await;
+        .await
+        .unwrap();
 
     let records = read_records(&path);
     assert_eq!(records.len(), 1);

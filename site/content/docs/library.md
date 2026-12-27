@@ -1,7 +1,10 @@
 +++
 title = "Library"
-description = "Embedding Bergman: the API contract, the observer hook, and what the library deliberately refuses to do."
+description = "Embed Iceberg table maintenance in a Rust service: features, the API, observers and approval gates, schedules and errors."
 weight = 9
+
+[extra]
+seo_title = "Embed Iceberg maintenance in a Rust service"
 +++
 The `bergman` binary is a thin consumer of the same public API — anything the
 CLI can do, an embedder can do.
@@ -36,7 +39,7 @@ let config = Config::from_path("bergman.toml")?;
 let bergman = Bergman::new(config).await?;
 
 // Reads only.
-let health = bergman.inspect().await?;
+let health = bergman.inspect().await;   // tables, and what could not be examined
 let plan   = bergman.plan().await?;
 
 // The first call that writes anything.
@@ -66,6 +69,10 @@ What a run did is in the report as numbers, per operation and in total:
 let changes = report.changes();
 tracing::info!(reclaimed = ?changes.bytes_deleted, rewritten = ?changes.data_bytes_written);
 ```
+
+`Inspection`, `MaintenancePlan` and `RunReport` each carry `unexamined`: the tables
+and namespaces that could not be read, with the error. One unreadable table never
+hides the others.
 
 A plan may carry **notes**: work the policy asked for that a table cannot
 receive, with the reason — an [encrypted table](@/docs/compaction.md#what-is-refused),
@@ -171,7 +178,8 @@ async fn operation_starting(&self, ctx: OperationContext<'_>) -> bool {
 ### Deletion manifests
 
 `deleting_files` receives the **complete list before the first deletion**, so a
-record survives a crash mid-deletion.
+record survives a crash mid-deletion. Returning an error stops the deletion: what
+cannot be recorded is not deleted.
 
 ### Combining observers
 
@@ -179,7 +187,7 @@ record survives a crash mid-deletion.
 use bergman::obs::Observers;
 
 let observers = Observers::new()
-    .with(Arc::new(AuditObserver::new(JsonlSink::open("audit.jsonl")?, run_id)))
+    .with(Arc::new(AuditObserver::new(JsonlSink::open("audit.jsonl")?)))
     .with(Arc::new(metrics))
     .with(Arc::new(approval_gate));
 ```
@@ -276,4 +284,6 @@ match bergman.run(&plan).await {
 
 A conflict is `Replan`, never `Retry`: re-submitting a commit computed against a
 moved table can resurrect deleted rows — see
-[Architecture](@/docs/architecture.md#commits).
+[Architecture](@/docs/architecture.md#commits). `Error::CommitUnknown` means the
+answer was lost and the table does not show the commit; the next plan starts from
+whatever the table says.

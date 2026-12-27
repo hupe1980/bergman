@@ -67,6 +67,64 @@ pub struct CatalogPolicy {
     pub notes: Vec<String>,
 }
 
+impl CatalogPolicy {
+    /// Turn off the operation a policy governs, because the policy exists and
+    /// what it says cannot be known.
+    ///
+    /// Dropping it instead would run the operation under defaults — expiring
+    /// history under a retention nobody chose, or compacting a table whose
+    /// policy said not to. A rule in `bergman.toml` still wins.
+    fn refuse(&mut self, policy: &ApplicablePolicy, note: String) {
+        self.layers.push(CatalogLayer {
+            settings: switch(&policy.policy_type, false),
+            from: provenance(policy),
+        });
+        self.notes.push(note);
+    }
+}
+
+/// The settings that turn one policy type's operation on or off.
+fn switch(policy_type: &str, on: bool) -> TableSettings {
+    let mut settings = TableSettings::default();
+    match policy_type {
+        "system.data-compaction" => {
+            settings.compaction = Some(CompactionSettings {
+                enabled: Some(on),
+                ..Default::default()
+            });
+        }
+        "system.metadata-compaction" => {
+            settings.manifests = Some(ManifestSettings {
+                rewrite: Some(on),
+                ..Default::default()
+            });
+        }
+        "system.snapshot-expiry" => {
+            settings.snapshots = Some(SnapshotSettings {
+                enabled: Some(on),
+                ..Default::default()
+            });
+        }
+        "system.orphan-file-removal" => {
+            settings.orphans = Some(OrphanSettings {
+                enabled: Some(on),
+                ..Default::default()
+            });
+        }
+        _ => {}
+    }
+    settings
+}
+
+fn provenance(policy: &ApplicablePolicy) -> Provenance {
+    Provenance::CatalogPolicy {
+        name: policy.name.clone(),
+        policy_type: policy.policy_type.clone(),
+        inherited: policy.inherited,
+        attached_at: policy.namespace.join("."),
+    }
+}
+
 /// The four types Bergman understands.
 const TYPES: [&str; 4] = [
     "system.data-compaction",
@@ -91,24 +149,31 @@ pub fn from_polaris(policies: &[ApplicablePolicy]) -> CatalogPolicy {
                     out.layers.push(layer);
                     out.notes.append(&mut notes);
                 }
-                Err(reason) => out.notes.push(format!(
-                    "catalog policy \"{}\" ({policy_type}) was not applied: {reason}",
-                    policy.name
-                )),
+                Err(reason) => out.refuse(
+                    policy,
+                    format!(
+                        "catalog policy \"{}\" ({policy_type}) cannot be applied, so it turns \
+                         the operation off: {reason}",
+                        policy.name
+                    ),
+                ),
             },
             // Polaris allows one inheritable policy of a type per entity and
             // resolves the hierarchy itself, so two in one answer is not a
             // shape the protocol produces. Picking one would be a guess about
             // which the catalog meant.
-            many => out.notes.push(format!(
-                "{} catalog policies of type {policy_type} apply ({}); none was applied, \
-                 because choosing between them would be a guess",
-                many.len(),
-                many.iter()
-                    .map(|p| format!("\"{}\"", p.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+            many => out.refuse(
+                many[0],
+                format!(
+                    "{} catalog policies of type {policy_type} apply ({}); choosing between them \
+                     would be a guess, so they turn the operation off",
+                    many.len(),
+                    many.iter()
+                        .map(|p| format!("\"{}\"", p.name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
         }
     }
     out
@@ -189,11 +254,7 @@ fn layer(policy: &ApplicablePolicy) -> Result<(CatalogLayer, Vec<String>), Strin
         "system.orphan-file-removal" => {
             let older_than = content
                 .max_orphan_file_age_in_days
-                .map(|d| {
-                    (d.is_finite() && d >= 0.0)
-                        .then(|| Duration::from_secs_f64(d * 86_400.0))
-                        .ok_or(format!("max_orphan_file_age_in_days = {d}"))
-                })
+                .map(|d| duration_of_days(d).ok_or(format!("max_orphan_file_age_in_days = {d}")))
                 .transpose()?;
             // Never honoured. A scan of a location other than the table's own
             // deletes every file in it that this table does not name —
@@ -230,12 +291,7 @@ fn layer(policy: &ApplicablePolicy) -> Result<(CatalogLayer, Vec<String>), Strin
     Ok((
         CatalogLayer {
             settings,
-            from: Provenance::CatalogPolicy {
-                name: policy.name.clone(),
-                policy_type: policy.policy_type.clone(),
-                inherited: policy.inherited,
-                attached_at: policy.namespace.join("."),
-            },
+            from: provenance(policy),
         },
         notes,
     ))
@@ -256,7 +312,12 @@ fn days(v: &serde_json::Value) -> Option<Duration> {
         serde_json::Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }?;
-    (d.is_finite() && d >= 0.0).then(|| Duration::from_secs_f64(d * 86_400.0))
+    duration_of_days(d)
+}
+
+/// `None` for a figure no duration can hold, as well as for a negative one.
+fn duration_of_days(days: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(days * 86_400.0).ok()
 }
 
 #[cfg(test)]
@@ -341,15 +402,35 @@ mod tests {
     }
 
     #[test]
-    fn unusable_content_is_reported_and_supplies_nothing() {
+    fn a_policy_that_cannot_be_applied_turns_its_operation_off() {
         for content in [
             r#"not json"#,
             r#"{"version":"2099-01-01","enable":true}"#,
             r#"{"enable":true,"config":{"target_file_size_bytes":0}}"#,
+            r#"{"enable":false,"config":{"target_file_size_bytes":0}}"#,
         ] {
             let mapped = from_polaris(&[policy("system.data-compaction", content)]);
-            assert!(mapped.layers.is_empty(), "{content}");
+            assert_eq!(mapped.layers.len(), 1, "{content}");
+            let compaction = mapped.layers[0].settings.compaction.as_ref().unwrap();
+            assert_eq!(compaction.enabled, Some(false), "{content}");
             assert_eq!(mapped.notes.len(), 1, "{content}: {:?}", mapped.notes);
+        }
+    }
+
+    #[test]
+    fn an_age_no_duration_can_hold_is_refused_rather_than_fatal() {
+        for age in ["1e300", "-1"] {
+            let mapped = from_polaris(&[
+                policy(
+                    "system.orphan-file-removal",
+                    &format!(r#"{{"enable":true,"max_orphan_file_age_in_days":{age}}}"#),
+                ),
+                policy(
+                    "system.snapshot-expiry",
+                    &format!(r#"{{"enable":true,"config":{{"max_snapshot_age_days":{age}}}}}"#),
+                ),
+            ]);
+            assert_eq!(mapped.notes.len(), 2, "{age}: {:?}", mapped.notes);
         }
     }
 
@@ -359,7 +440,8 @@ mod tests {
             policy("system.data-compaction", r#"{"enable":true}"#),
             policy("system.data-compaction", r#"{"enable":false}"#),
         ]);
-        assert!(mapped.layers.is_empty());
+        let compaction = mapped.layers[0].settings.compaction.as_ref().unwrap();
+        assert_eq!(compaction.enabled, Some(false));
         assert_eq!(mapped.notes.len(), 1);
     }
 
