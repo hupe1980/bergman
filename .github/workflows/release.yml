@@ -191,16 +191,22 @@ jobs:
     # as from the image push. Testing the release path must never be able to
     # burn a version number.
     if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    # crates.io trusts this workflow file in this environment, so no token is
+    # stored: renaming either breaks publishing.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # One crate, so one publish. Owning the commit layer rather than forking
-      # `iceberg-rust` is what keeps this possible at all — Cargo rejects git
-      # dependencies on crates.io.
-      - run: cargo publish --locked --all-features
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # `verify` built this package from the same commit. Not building it again
+      # keeps the token away from dependencies' build scripts.
+      - run: cargo publish --locked --all-features --no-verify
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   release:
     name: GitHub release
