@@ -1,10 +1,8 @@
 //! Layered resolution, and the record of which layer answered.
 //!
-//! Resolution walks four layers: the matching rule, the config defaults, the
-//! table's own Iceberg properties, and finally the specification default. The
-//! layer that answered is kept alongside the value, because the question an
-//! operator actually asks is never "what is the target file size" — it is "why
-//! is it *that*".
+//! Resolution walks five layers: the matching rule, the config defaults, the
+//! catalog's policy, the table's own metadata, and the specification default. The
+//! layer that answered is kept alongside the value.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -386,24 +384,15 @@ type PropertySource<'a, T> = (&'a str, PropertyParser<'a, T>);
 
 /// A size or a count from a table property, which must be positive.
 ///
-/// Every property read through this is a divisor or a threshold, and a zero
-/// turns each one into its own opposite:
+/// A zero turns each of these into its opposite:
 ///
-/// - `write.target-file-size-bytes = 0` makes the oversized threshold zero, so
-///   **every file in the table is oversized**. The partition triggers on that
-///   alone, the "N in, N out" guard is deliberately disabled for oversized
-///   files, and the rolling writer is then handed a target of zero. The table
-///   rewrites itself, entirely, every cycle, forever.
+/// - `write.target-file-size-bytes = 0` makes **every file oversized**, so the
+///   table would rewrite itself entirely, every cycle.
 /// - `commit.manifest.target-size-bytes = 0` makes no manifest undersized, so
-///   manifest rewriting silently never runs.
-/// - `history.expire.min-snapshots-to-keep = 0` removes the retention floor
-///   that `[defaults]` is validated against — the config layer refuses a zero
-///   and the property layer would have waved it through.
+///   manifest rewriting would never run.
+/// - `history.expire.min-snapshots-to-keep = 0` removes the retention floor.
 ///
-/// Rejecting means falling through to the documented default, and the value is
-/// reported as a warning (see [`unparseable_properties`]) rather than failing
-/// the table: it is one table owner's mistake, and refusing to maintain a table
-/// over a property is the worse outcome.
+/// The value is reported as a warning (see [`unparseable_properties`]).
 fn parse_positive_u64(s: &str) -> Option<u64> {
     s.trim().parse().ok().filter(|v| *v > 0)
 }
@@ -490,23 +479,14 @@ impl EffectiveCompaction {
         }
     }
 
-    /// Which of a partition's files a rewrite would actually read.
+    /// Which of a partition's files a rewrite would actually read — the rule that
+    /// decides what compaction *costs*. The same line Spark draws in
+    /// `SizeBasedFileRewriter.filterFiles`.
     ///
-    /// This is the rule that decides what compaction *costs*, and getting it
-    /// wrong is expensive rather than incorrect: a partition that triggers
-    /// because a third of its files are small does not need its other two
-    /// thirds — already at target — read and written back to achieve it. Spark
-    /// draws the same line in `SizeBasedFileRewriter.filterFiles`, and drawing
-    /// it anywhere else would make a table maintained by both tools cost
-    /// different amounts depending on which one ran.
-    ///
-    /// Three ways a file earns a rewrite, and they are genuinely different:
-    ///
-    /// - **too small** — merging it is the whole point;
-    /// - **oversized** — nothing else ever splits it, and one unsplittable file
-    ///   is a task no reader can parallelise;
-    /// - **carrying deletes** — its size is irrelevant, because the rewrite is
-    ///   what applies the deletes and retires the delete files.
+    /// - **too small** — merging it is the point;
+    /// - **oversized** — nothing else splits it, and no reader can divide it;
+    /// - **carrying deletes** — whatever its size, because the rewrite is what
+    ///   retires the delete files.
     pub fn is_eligible(&self, size: u64, has_deletes: bool) -> bool {
         has_deletes || size < self.small_file_threshold() || size > self.large_file_threshold()
     }
@@ -523,6 +503,10 @@ pub struct EffectiveSnapshots {
     pub min_to_keep: Resolved<usize>,
     /// Whether expiration deletes the files it orphans.
     pub delete_files: Resolved<bool>,
+    /// Why the table's own retention cannot be read, when it is what would have
+    /// decided. Expiration refuses on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unusable: Option<String>,
 }
 
 /// Resolved manifest rewrite settings.
@@ -654,7 +638,7 @@ impl EffectivePolicy {
             ),
         };
 
-        let snapshots = EffectiveSnapshots {
+        let mut snapshots = EffectiveSnapshots {
             enabled: l.resolve(
                 |s| s.snapshots.as_ref().and_then(|c| c.enabled),
                 None,
@@ -685,7 +669,30 @@ impl EffectivePolicy {
                 false,
                 Provenance::BergmanDefault,
             ),
+            unusable: None,
         };
+        // Only when the property would have decided: a rule that sets the value
+        // itself does not care what the table misspelled.
+        snapshots.unusable = [
+            (
+                "history.expire.max-snapshot-age-ms",
+                &snapshots.max_age.from,
+            ),
+            (
+                "history.expire.min-snapshots-to-keep",
+                &snapshots.min_to_keep.from,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, from)| **from == Provenance::IcebergDefault)
+        .find_map(|(key, _)| facts.properties.get(key).map(|raw| (key, raw)))
+        .map(|(key, raw)| {
+            format!(
+                "table property {key} = {raw:?} is not a positive number, and expiring under a \
+                 default could remove history the table asked to keep; correct it, or set the \
+                 value in a rule"
+            )
+        });
 
         let manifests = EffectiveManifests {
             rewrite: l.resolve(
@@ -784,7 +791,9 @@ fn resolve_optional<T>(
 
 /// Iceberg properties Bergman consults, and how each is parsed. Present but
 /// unparseable values are reported rather than silently ignored — a table
-/// property that does nothing looks exactly like one that works.
+/// property that does nothing looks exactly like one that works. The two
+/// retention properties are not here: those are refused, not defaulted (see
+/// [`EffectiveSnapshots::unusable`]).
 fn unparseable_properties(properties: &HashMap<String, String>) -> Vec<String> {
     /// A property name and a check for whether its value parses.
     type Check = (&'static str, fn(&str) -> bool);
@@ -792,12 +801,6 @@ fn unparseable_properties(properties: &HashMap<String, String>) -> Vec<String> {
     const CHECKED: &[Check] = &[
         ("write.target-file-size-bytes", |s| {
             parse_positive_u64(s).is_some()
-        }),
-        ("history.expire.max-snapshot-age-ms", |s| {
-            parse_millis(s).is_some()
-        }),
-        ("history.expire.min-snapshots-to-keep", |s| {
-            parse_positive_usize(s).is_some()
         }),
         ("commit.manifest.target-size-bytes", |s| {
             parse_positive_u64(s).is_some()
@@ -981,8 +984,9 @@ mod tests {
             ("history.expire.min-snapshots-to-keep", "0"),
         ] {
             let resolved = decide(MATCH_ALL, &[(key, value)]);
+            let said = resolved.warnings.iter().chain(&resolved.snapshots.unusable);
             assert!(
-                resolved.warnings.iter().any(|w| w.contains(key)),
+                said.into_iter().any(|w| w.contains(key)),
                 "{key} = {value} was accepted: {:?}",
                 resolved.warnings
             );

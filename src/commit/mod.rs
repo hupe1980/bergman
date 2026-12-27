@@ -1,18 +1,10 @@
 //! Bergman's own commit layer.
 //!
 //! An Iceberg commit is `(requirements, updates)` applied atomically. The
-//! `iceberg` crate cannot express one from outside: no `Transaction` action
-//! removes a data file, `TransactionAction` is `pub(crate)`, and
-//! [`iceberg::TableCommit`]'s builder is `pub(crate)`. Compaction and manifest
-//! rewriting are therefore unreachable through that API.
-//!
-//! The common answer is to fork — `nimtable/iceberg-compaction` pins
-//! `risingwavelabs/iceberg-rust` at a git revision — which costs a rebase
-//! forever and a crate that cannot be published, since Cargo rejects git
-//! dependencies on crates.io.
-//!
-//! Bergman owns the one blocked layer instead. Every piece of a commit is
-//! already public; only the delivery is not:
+//! `iceberg` crate cannot express a rewrite from outside: no `Transaction`
+//! action removes a data file, and `TransactionAction` and
+//! [`iceberg::TableCommit`]'s builder are `pub(crate)`. Every piece is public,
+//! though; only the delivery is not:
 //!
 //! | Piece | Upstream API |
 //! |---|---|
@@ -23,14 +15,12 @@
 //! | Data files | [`iceberg::writer`] |
 //! | **Delivering the commit** | **— nothing** |
 //!
-//! So the manifests, manifest list and snapshot are written with upstream's own
-//! writers, and only `(requirements, updates)` is delivered here. The bytes on
-//! the wire are what `iceberg-catalog-rest` would send: the same serialized
-//! types, the same endpoint.
+//! So upstream's own writers produce the manifests, manifest list and snapshot,
+//! and only `(requirements, updates)` is delivered here, as the bytes
+//! `iceberg-catalog-rest` would send.
 //!
-//! Operations are written against [`TableCommitter`] rather than a transport,
-//! so an upstream action that can express a rewrite becomes a second
-//! implementation and nothing above this module changes.
+//! Operations are written against [`TableCommitter`] rather than a transport, so
+//! nothing above this module depends on how a commit is delivered.
 
 mod auth;
 pub(crate) mod rest;
@@ -53,9 +43,7 @@ use crate::error::Result;
 /// reason, and on some deployments it is a different bucket.
 ///
 /// Bergman writes manifests and manifest lists itself, so it has to honour this
-/// or it puts them where the table said they do not go. The released
-/// `iceberg-rust` does not read the property at all (0.11.0 adds it), which is
-/// why this is here rather than borrowed.
+/// or it puts them where the table said they do not go.
 ///
 /// The trailing slash is trimmed so callers can join with `/` unconditionally.
 pub(crate) fn metadata_dir(metadata: &iceberg::spec::TableMetadata) -> String {
@@ -72,10 +60,8 @@ pub(crate) fn metadata_dir(metadata: &iceberg::spec::TableMetadata) -> String {
 
 /// Delivers a commit to a catalog.
 ///
-/// The abstraction exists so operations do not know *how* a commit is
-/// delivered. Today there is one implementation, speaking REST. When upstream
-/// grows an action that can express a rewrite, a second implementation wraps it
-/// and the operations are untouched.
+/// Operations do not know *how* a commit is delivered; [`RestCommitter`] speaks
+/// REST.
 #[async_trait]
 pub trait TableCommitter: Send + Sync + std::fmt::Debug {
     /// Apply `updates` atomically, provided every requirement still holds.

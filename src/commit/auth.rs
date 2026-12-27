@@ -7,8 +7,8 @@
 //! work and quietly changes nothing.
 //!
 //! This module therefore speaks the same property vocabulary the catalog client
-//! does — `token`, `credential`, `oauth2-server-uri`, `scope` — so one
-//! configuration authenticates both.
+//! does — `token`, `credential`, `oauth2-server-uri`, `scope`, `audience`,
+//! `resource` — so one configuration authenticates both.
 //!
 //! It also **renews**, which `iceberg-catalog-rest` does not, and the read
 //! client presents this source's token too (see
@@ -30,6 +30,13 @@ use crate::error::{Error, Result};
 /// fetched and being used. A minute covers a slow commit and any clock skew
 /// between Bergman and the authorization server.
 const REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// How long a token is trusted when the server does not say.
+///
+/// `expires_in` is optional and its absence does not mean "forever". An
+/// exchange costs one small request, so this errs short: a daemon holding a
+/// token that quietly died would fail every table until it was restarted.
+const UNSTATED_LIFETIME: Duration = Duration::from_secs(300);
 
 /// What a catalog expects Bergman to present.
 ///
@@ -58,6 +65,8 @@ pub enum Credential {
         client_secret: String,
         /// The scope to request.
         scope: String,
+        /// `audience` and `resource`, for an identity provider that wants them.
+        extra: Vec<(&'static str, String)>,
     },
 }
 
@@ -72,6 +81,7 @@ impl std::fmt::Debug for Credential {
                 token_endpoint,
                 client_id,
                 scope,
+                extra,
                 client_secret: _,
             } => f
                 .debug_struct("Credential::ClientCredentials")
@@ -81,6 +91,7 @@ impl std::fmt::Debug for Credential {
                 .field("client_id", client_id)
                 .field("client_secret", &"<redacted>")
                 .field("scope", scope)
+                .field("extra", extra)
                 .finish(),
         }
     }
@@ -133,6 +144,10 @@ impl Credential {
                 .get("scope")
                 .cloned()
                 .unwrap_or_else(|| "catalog".to_string()),
+            extra: ["audience", "resource"]
+                .into_iter()
+                .filter_map(|key| properties.get(key).map(|value| (key, value.clone())))
+                .collect(),
         })
     }
 
@@ -158,9 +173,7 @@ pub struct TokenSource {
 #[derive(Clone)]
 struct Cached {
     token: String,
-    /// `None` when the server did not say, in which case the token is used
-    /// until something rejects it.
-    renew_at: Option<std::time::Instant>,
+    renew_at: std::time::Instant,
 }
 
 /// The subset of an `OAuth2` token response Bergman uses.
@@ -222,17 +235,19 @@ impl TokenSource {
             client_id,
             client_secret,
             scope,
+            extra,
         } = &self.credential
         else {
             unreachable!("only client credentials are exchanged");
         };
 
-        let form = [
+        let mut form = vec![
             ("grant_type", "client_credentials"),
             ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
             ("scope", scope.as_str()),
         ];
+        form.extend(extra.iter().map(|(key, value)| (*key, value.as_str())));
 
         let response = self
             .client
@@ -260,14 +275,16 @@ impl TokenSource {
 
         Ok(Cached {
             token: body.access_token,
-            renew_at: body.expires_in.map(|seconds| {
-                let lifetime = Duration::from_secs(seconds);
+            renew_at: {
+                let lifetime = body
+                    .expires_in
+                    .map_or(UNSTATED_LIFETIME, Duration::from_secs);
                 // A token whose whole life is shorter than the margin is
                 // renewed halfway through rather than immediately, which would
                 // spin.
                 let ahead = lifetime.checked_sub(REFRESH_MARGIN).unwrap_or(lifetime / 2);
                 std::time::Instant::now() + ahead
-            }),
+            },
         })
     }
 }
@@ -285,12 +302,7 @@ impl std::fmt::Debug for Cached {
 
 impl Cached {
     fn is_due(&self) -> bool {
-        match self.renew_at {
-            Some(at) => std::time::Instant::now() >= at,
-            // The server named no lifetime, so there is nothing to renew
-            // against. The token is used until something rejects it.
-            None => false,
-        }
+        std::time::Instant::now() >= self.renew_at
     }
 }
 
@@ -329,7 +341,7 @@ mod tests {
 
         let cached = Cached {
             token: "a-bearer-token".into(),
-            renew_at: None,
+            renew_at: std::time::Instant::now(),
         };
         assert!(!format!("{cached:?}").contains("a-bearer-token"));
 
@@ -372,7 +384,9 @@ mod tests {
                 client_secret,
                 scope,
                 token_endpoint,
+                extra,
             } => {
+                assert!(extra.is_empty());
                 assert_eq!(client_id, "svc-bergman");
                 assert_eq!(client_secret, "hunter2");
                 // The specification's default, and what the catalog client
@@ -405,6 +419,7 @@ mod tests {
                 ("credential", "id:secret"),
                 ("oauth2-server-uri", "https://idp.example.com/token"),
                 ("scope", "lakehouse"),
+                ("audience", "lake"),
             ]),
             None,
             "https://c",
@@ -415,8 +430,10 @@ mod tests {
             Credential::ClientCredentials {
                 token_endpoint,
                 scope,
+                extra,
                 ..
             } => {
+                assert_eq!(extra, [("audience", "lake".to_string())]);
                 assert_eq!(token_endpoint, "https://idp.example.com/token");
                 assert_eq!(scope, "lakehouse");
             }
@@ -450,27 +467,15 @@ mod tests {
         // and being used.
         let fresh = Cached {
             token: "t".into(),
-            renew_at: Some(std::time::Instant::now() + Duration::from_secs(300)),
+            renew_at: std::time::Instant::now() + Duration::from_secs(300),
         };
         assert!(!fresh.is_due());
 
         let stale = Cached {
             token: "t".into(),
-            renew_at: Some(std::time::Instant::now() - Duration::from_secs(1)),
+            renew_at: std::time::Instant::now() - Duration::from_secs(1),
         };
         assert!(stale.is_due());
-    }
-
-    #[test]
-    fn a_token_with_no_stated_lifetime_is_never_renewed() {
-        // There is nothing to renew against, so it is used until something
-        // rejects it. Guessing a lifetime would re-authenticate on a cadence
-        // the server never asked for.
-        let cached = Cached {
-            token: "t".into(),
-            renew_at: None,
-        };
-        assert!(!cached.is_due());
     }
 
     #[test]

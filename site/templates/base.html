@@ -10,31 +10,34 @@
   {%- set page_title = page.title -%}
   {%- set page_desc = page.description | default(value=config.description) -%}
   {%- set page_url = page.permalink -%}
+  {%- set seo_title = page.extra.seo_title | default(value=page.title) -%}
   {%- set is_doc = true -%}
 {%- elif section and section.path != "/" -%}
   {%- set page_title = section.title -%}
   {%- set page_desc = section.description | default(value=config.description) -%}
   {%- set page_url = section.permalink -%}
+  {%- set seo_title = "Apache Iceberg maintenance guides" -%}
   {%- set is_doc = true -%}
 {%- else -%}
   {#- The landing page is the site: its title is the site's, not "X · Bergman". -#}
   {%- set page_title = config.title -%}
   {%- set page_desc = config.description -%}
   {%- set page_url = config.base_url ~ "/" -%}
+  {%- set seo_title = "Apache Iceberg maintenance without the JVM" -%}
   {%- set is_doc = false -%}
 {%- endif -%}
 {%- set home = config.base_url ~ "/" -%}
 {%- set software_id = home ~ "#software" -%}
 {%- set og_image = get_url(path=config.extra.og_image, trailing_slash=false) -%}
 
-<title>{% if is_doc %}{{ page_title }} · {{ config.title }} for Apache Iceberg{% else %}{{ config.title }} — Apache Iceberg maintenance without the JVM{% endif %}</title>
+<title>{% if is_doc %}{{ seo_title }} · {{ config.title }}{% else %}{{ config.title }} — {{ seo_title }}{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
 <link rel="canonical" href="{{ page_url }}">
 {% block robots %}{% endblock robots %}
 
 <meta property="og:type" content="{% if is_doc %}article{% else %}website{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{{ page_title }}">
+<meta property="og:title" content="{{ seo_title }}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ page_url }}">
 <meta property="og:image" content="{{ og_image }}">
@@ -42,7 +45,7 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Bergman — {{ config.extra.tagline }}">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{{ page_title }}">
+<meta name="twitter:title" content="{{ seo_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
 <meta name="twitter:image" content="{{ og_image }}">
 
@@ -62,7 +65,7 @@
   "@graph": [
     {
       "@type": "TechArticle",
-      "headline": {{ page_title | json_encode | safe }},
+      "headline": {{ seo_title | json_encode | safe }},
       "description": {{ page_desc | json_encode | safe }},
       "url": {{ page_url | json_encode | safe }},
       "image": {{ og_image | json_encode | safe }},

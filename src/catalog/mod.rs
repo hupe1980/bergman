@@ -12,7 +12,7 @@ pub mod polaris;
 pub(crate) mod read;
 mod storage;
 
-pub use discovery::{DiscoveredTable, NamespaceSource, discover};
+pub use discovery::{DiscoveredTable, Discovery, NamespaceSource, discover};
 pub use storage::{StorageScheme, resolving_factory};
 
 use std::collections::HashMap;
@@ -113,14 +113,22 @@ pub enum CatalogKind {
 ///
 /// Deny-list rather than allow-list is the wrong default for a security check,
 /// so this is a *substring* rule over the words that mark a secret in Iceberg's
-/// property vocabulary — `secret`, `key`, `token`, `credential`, `password`,
-/// `sas`. It over-redacts (`s3.access-key-id` is an identifier, not a secret)
+/// property vocabulary, plus every `header.*`, whose names are the operator's
+/// own. It over-redacts (`s3.access-key-id` is an identifier, not a secret)
 /// and that is the correct direction to be wrong in: a redacted identifier
 /// costs an operator one lookup, a logged secret costs a rotation.
 fn is_secret_property(key: &str) -> bool {
-    const MARKERS: [&str; 6] = ["secret", "key", "token", "credential", "password", "sas"];
+    const MARKERS: [&str; 7] = [
+        "secret",
+        "key",
+        "token",
+        "credential",
+        "password",
+        "sas",
+        "connection-string",
+    ];
     let key = key.to_ascii_lowercase();
-    MARKERS.iter().any(|marker| key.contains(marker))
+    key.starts_with("header.") || MARKERS.iter().any(|marker| key.contains(marker))
 }
 
 impl std::fmt::Debug for CatalogConfig {
@@ -185,6 +193,16 @@ pub struct CatalogConnection {
 }
 
 impl CatalogConfig {
+    /// Whether `namespaces` lets this deployment maintain tables in `namespace`.
+    pub(crate) fn holds(&self, namespace: &[String]) -> bool {
+        self.namespaces.as_ref().is_none_or(|roots| {
+            roots.iter().any(|root| {
+                let root: Vec<&str> = root.split('.').collect();
+                namespace.len() >= root.len() && root.iter().zip(namespace).all(|(a, b)| a == b)
+            })
+        })
+    }
+
     /// Connect both clients.
     ///
     /// Credentials are read from the environment here rather than at parse
@@ -219,13 +237,24 @@ impl CatalogConfig {
             REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
         };
 
-        let tokens = Arc::new(crate::commit::TokenSource::new(
+        // `header.authorization` replaces whatever Bergman would present, which
+        // is what the property means to every other Iceberg client.
+        let credential = if self
+            .properties
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("header.authorization"))
+        {
+            crate::commit::Credential::None
+        } else {
             crate::commit::Credential::from_properties(
                 &self.properties,
                 self.explicit_token()?,
                 &self.uri,
-            )?,
-            crate::commit::http_client()?,
+            )?
+        };
+        let tokens = Arc::new(crate::commit::TokenSource::new(
+            credential,
+            crate::commit::http_client(&self.properties)?,
         ));
 
         // The commit client first: it reads `/v1/config` and refuses a catalog
@@ -235,6 +264,7 @@ impl CatalogConfig {
             crate::commit::RestCommitter::connect(
                 &self.uri,
                 self.warehouse.as_deref(),
+                &self.properties,
                 Arc::clone(&tokens),
             )
             .await?,
@@ -261,7 +291,8 @@ impl CatalogConfig {
         let policy = match self.policy_source {
             None => None,
             Some(PolicySource::Polaris) => Some(Arc::new(polaris::PolarisPolicies::new(
-                &self.uri,
+                committer.http(),
+                committer.uri(),
                 committer.prefix().ok_or_else(|| {
                     Error::config(format!(
                         "catalog \"{}\" is a Polaris policy source, but its /v1/config named \
@@ -270,7 +301,7 @@ impl CatalogConfig {
                     ))
                 })?,
                 Arc::clone(&tokens),
-            )?)),
+            ))),
         };
 
         Ok(CatalogConnection {

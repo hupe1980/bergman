@@ -5,6 +5,79 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Bergman is pre-1.0: **breaking changes land in minor versions**, each with a migration note.
 
+## [0.7.0] — 2026-12-27
+
+**Upgrade if you compact tables holding imported files, or remove orphans from tables that share
+files.** Two kinds of silent damage were possible in 0.6.0 and earlier:
+
+- **Imported files, compacted** ([#9](https://github.com/hupe1980/bergman/issues/9)). A file added
+  with `add_files`, or written before a type was changed, could lose whole columns: a struct or list
+  in a file without field ids, and a type `iceberg` 0.11.0 does not convert (`binary` where the table
+  says `string`, `date` where it says `timestamp`), were rewritten as **null**, and the run reported
+  success. Renamed columns could exchange values. To check a table, compare the null counts of such
+  columns in the current snapshot with those of the snapshot before the compaction. Rewriting does not
+  bring values back: roll the table back while that snapshot is retained, then compact again.
+- **`gc.enabled = false`** ([#10](https://github.com/hupe1980/bergman/issues/10)). Orphan removal
+  deleted files of tables that forbid it, usually because a clone or a migrated table reads the same
+  files. It is refused now, and `plan` says so for expiration too.
+
+**Also check your schedules.** Weekday numbers now mean what `crontab` says: `0 3 * * 1` runs on
+Monday. It ran on Sunday before.
+
+### Breaking
+
+- **A rule's `schedule` replaces `--interval`** for the tables it governs, and `[defaults].schedule`
+  does so for every table whose rule states none. Before, those tables ran on both. A schedule that
+  restricts both the day of the month and the weekday is refused.
+- **A retention setting Bergman cannot use turns the operation off** instead of falling back to a
+  default: a malformed `history.expire.*` table property, and a Polaris policy that does not parse, is
+  out of range, or occurs twice.
+- **The byte budget is spent partition by partition**, so a table larger than the budget is compacted
+  over several cycles rather than never.
+- **A table or namespace that cannot be examined no longer ends the run.** It is listed under
+  `unexamined`, everything else is maintained, and `run` and `status` exit `2`.
+- JSON: `inspect` prints `{tables, unexamined}`; `policy explain` prints `{table, decision, unread}`;
+  plans, reports and `/status` gain `unexamined`; an operation lists its partitions under `targets`,
+  each with its files and bytes.
+- Library: `Bergman::inspect` returns `Inspection` and does not fail; `inspect_matching` returns
+  `Result<Inspection>`; `explain` returns `PolicyExplanation`; `MaintenanceObserver::deleting_files`
+  returns `Result<()>`, and an error stops the deletion; `Policy::cadence` and `Policy::cadences`
+  replace `Policy::schedules`; `sched::Trigger` is `Timer` or `Event`, and `Timetable` replaces
+  `TriggerSet`; `Error` gains `CommitUnknown`; `UneventfulReason::Failed` and
+  `TableHealth::schema_hazard` are gone; `RestCommitter::connect` takes the catalog's properties.
+
+To migrate a `bergman.toml`: check weekday numbers, and give a rule no `schedule` if its tables should
+follow `--interval`. Nothing else changes in the file.
+
+### Added
+
+- **Streaming sinks keep their place.** Flink and Kafka Connect find their last commit by walking the
+  snapshots back from the head. Bergman repeats that entry on the snapshots it adds, so maintaining a
+  table while its sink is idle, and expiring what is behind, no longer makes a restored job commit twice.
+- Orphan removal skips hidden paths (`_temporary`, `.hive-staging`) as Iceberg's own does, and stops
+  when the metadata names a listed file under another bucket or scheme. There are ten checks now.
+- `header.*` catalog properties reach every request, commits and policy reads included; `audience` and
+  `resource` are sent with an OAuth2 credential.
+- Orphan removal and cleanup use the credentials the catalog vends for the table.
+
+### Fixed
+
+- **Each input file is checked against the table's schema before it is read**, from its own footer. One
+  that would be read back wrongly is left as it is, by name, and the rest of the partition is compacted.
+  A whole table is no longer refused for a schema in its history.
+- Compaction, manifest rewriting and orphan removal are refused on two kinds of table whose metadata
+  `iceberg` 0.11.0 misreads: a v3 table whose partition names Avro cannot carry, and one with equality
+  deletes under an all-`void` partition spec beside another spec.
+- **A commit whose answer is lost is looked up in the table** and reported as what it was. It was
+  reported as failed even when it had been applied.
+- **Nothing is deleted when the audit record cannot be written.**
+- A nested table is found at any depth below the location, whatever its metadata directory is called.
+- `/events` compares the whole token; before, a token whose length differed by a multiple of 256 and
+  agreed on the shared part was accepted. Binary CloudEvents with percent-encoded names are understood.
+- A maintenance window that starts in the hour a clock change skips still opens.
+- A token whose lifetime the server does not state is renewed after five minutes rather than never.
+- `header.*` and `connection-string` properties are redacted in `Debug`.
+
 ## [0.6.0] — 2026-12-24
 
 **Upgrade if you compact.** Two defects in 0.5.0 and earlier could make compaction lose or hide data

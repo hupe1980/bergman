@@ -60,6 +60,19 @@ pub enum Error {
         detail: String,
     },
 
+    /// The catalog's answer to a commit never arrived, so it may or may not
+    /// have been applied.
+    ///
+    /// Neither a conflict nor a failure. [`crate::ops`] reloads the table and
+    /// looks for the snapshot before reporting either.
+    #[error("the commit to {table} may or may not have been applied: {detail}")]
+    CommitUnknown {
+        /// The table the commit was for.
+        table: String,
+        /// What the catalog, or the connection, said instead of an answer.
+        detail: String,
+    },
+
     /// A plan was invalidated by a concurrent commit before it could be applied.
     ///
     /// Distinct from [`Error::CommitConflict`]: that one is the catalog
@@ -149,9 +162,11 @@ impl Error {
             // A deadline says the world was too slow, not that the request was
             // wrong. Coming back is the right response — next cycle, since the
             // budget for this one is spent.
-            Error::Catalog(_) | Error::Storage(_) | Error::Io(_) | Error::Timeout { .. } => {
-                Disposition::Retry
-            }
+            Error::Catalog(_)
+            | Error::CommitUnknown { .. }
+            | Error::Storage(_)
+            | Error::Io(_)
+            | Error::Timeout { .. } => Disposition::Retry,
 
             // These describe the request, not the world. They will fail the
             // same way forever.
@@ -161,6 +176,14 @@ impl Error {
             | Error::Metadata { .. }
             | Error::Unsupported(_) => Disposition::Terminal,
         }
+    }
+
+    /// Whether the catalog says the table or namespace does not exist.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Error::Catalog(e) if matches!(
+            e.kind(),
+            iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+        ))
     }
 
     /// Whether the caller should rebuild the plan and try again.

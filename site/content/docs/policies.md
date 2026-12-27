@@ -1,7 +1,10 @@
 +++
 title = "Policies"
-description = "How a rule matches a table, how five layers resolve a setting, and how to find out why a value is what it is."
+description = "Which Iceberg tables a rule matches, how each maintenance setting is resolved through five layers, and how to see where a value came from."
 weight = 3
+
+[extra]
+seo_title = "Iceberg table maintenance policies"
 +++
 A policy declares *intent*; whether anything runs is decided by measuring the
 table ([Compaction](@/docs/compaction.md#triggers)).
@@ -160,14 +163,22 @@ What is read, and where it lands:
 | `system.orphan-file-removal` | `enable` | `orphans.enabled` |
 | | `max_orphan_file_age_in_days` | `orphans.older_than` |
 
-Only content of schema version `2025-02-03` is read. Everything else is
-**reported as a plan warning**, not silently dropped:
+Only content of schema version `2025-02-03` is read. What Bergman does not
+support is a **plan warning**:
 
 - an orphan-file-removal policy's `locations` — Bergman scans only the table's
   own location;
-- any other `config` key;
-- **two policies of one type** on one table — neither is applied;
-- content that does not parse, or names another schema version.
+- any other `config` key.
+
+A policy Bergman cannot apply turns **that operation off** for the table, unless
+a rule or `[defaults]` states the operation's `enabled` itself:
+
+- content that does not parse, or names another schema version;
+- a value that is out of range;
+- two policies of one type on one table.
+
+Running the operation with a default instead could expire what the policy was
+written to keep.
 
 A catalog policy **never sets orphan `mode`**: enabling orphan removal through
 Polaris enables the scan, which stays `dry-run` unless `bergman.toml` says
@@ -184,7 +195,6 @@ from:
 ```
 
 ## Provenance
-
 
 ```bash
 bergman policy explain prod.analytics.events
@@ -270,4 +280,4 @@ CI:
 - run: bergman policy lint --config bergman.toml
 ```
 
-Schedules accept five-field crontab (`0 */2 * * *`) and six-field with seconds.
+[Schedules](@/docs/configuration.md#schedule) are checked too.

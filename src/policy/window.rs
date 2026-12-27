@@ -115,10 +115,17 @@ pub fn next_open(window: &MaintenanceWindow, now: DateTime<Utc>) -> DateTime<Utc
             break;
         };
         let naive = date.and_time(window.start);
-        // A local time can be ambiguous or non-existent across a DST boundary.
-        // `latest()` picks a real instant in both cases rather than failing, so
-        // a clock change costs at most an hour of window rather than a panic.
-        if let Some(candidate) = window.timezone.from_local_datetime(&naive).latest() {
+        // A clock change can make a local time happen twice or not at all.
+        // Twice takes the first; not at all steps forward to the first minute
+        // that exists, or a window starting in the skipped hour would lose
+        // that whole night.
+        let first = (0..=180).find_map(|minutes| {
+            window
+                .timezone
+                .from_local_datetime(&(naive + chrono::Duration::minutes(minutes)))
+                .earliest()
+        });
+        if let Some(candidate) = first {
             let candidate = candidate.with_timezone(&Utc);
             if candidate > now {
                 return candidate;
@@ -217,5 +224,15 @@ mod tests {
     fn windows_render_back_the_way_they_were_written() {
         let raw = "22:00-06:00 Europe/Berlin";
         assert_eq!(MaintenanceWindow::parse(raw).unwrap().to_string(), raw);
+    }
+
+    #[test]
+    fn a_window_starting_in_the_hour_a_clock_change_skips_still_opens() {
+        // Berlin goes from 02:00 to 03:00 on 2026-03-29, so 02:30 never comes.
+        let window = MaintenanceWindow::parse("02:30-05:00 Europe/Berlin").unwrap();
+        let evening = Utc.with_ymd_and_hms(2026, 3, 28, 20, 0, 0).unwrap();
+        let opens = next_open(&window, evening);
+        assert_eq!(opens, Utc.with_ymd_and_hms(2026, 3, 29, 1, 0, 0).unwrap());
+        assert!(window.contains(opens));
     }
 }

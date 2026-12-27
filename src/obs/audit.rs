@@ -172,7 +172,7 @@ impl<S: AuditSink> super::MaintenanceObserver for AuditObserver<S> {
         }
     }
 
-    async fn deleting_files(&self, ctx: OperationContext<'_>, paths: &[String]) {
+    async fn deleting_files(&self, ctx: OperationContext<'_>, paths: &[String]) -> Result<()> {
         let mut record = AuditRecord::from_context(
             ctx,
             OperationResult::Succeeded {
@@ -182,9 +182,7 @@ impl<S: AuditSink> super::MaintenanceObserver for AuditObserver<S> {
         );
         record.deleted_files = paths.to_vec();
 
-        if let Err(e) = self.sink.write(&record) {
-            tracing::error!(error = %e, "deletion manifest could not be written");
-        }
+        self.sink.write(&record)
     }
 }
 

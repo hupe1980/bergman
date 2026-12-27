@@ -58,6 +58,11 @@ a = "Run Bergman, a single Rust binary. Point it at an Iceberg REST catalog, ena
 link = "docs/getting-started/"
 
 [[extra.faq]]
+q = "How do I expire Iceberg snapshots without Spark?"
+a = "Run bergman run --only expire-snapshots. It follows the table's own retention properties, or a maximum age and a minimum count you set, never expires a snapshot that a branch or tag keeps, and can delete the files expiration leaves behind."
+link = "docs/snapshots/"
+
+[[extra.faq]]
 q = "Which Iceberg catalogs does Bergman work with?"
 a = "Any catalog that speaks the Iceberg REST protocol, such as Apache Polaris, Lakekeeper, Nessie, Unity Catalog and Rustberg, with table files on S3, Google Cloud Storage or Azure. Other catalog protocols, such as Hive or JDBC, are not supported."
 link = "docs/configuration/"
@@ -69,7 +74,7 @@ link = "docs/compaction/#format-v3"
 
 [[extra.faq]]
 q = "Is it safe to delete orphan files while writers are running?"
-a = "Bergman only deletes files older than a grace period of at least 24 hours that no retained snapshot references, checks again just before deleting, and stops at a ceiling per run. Orphan removal is off by default, and starts as a dry run when you enable it."
+a = "Bergman only deletes files older than a grace period of at least 24 hours that no retained snapshot references, checks again just before deleting, and stops at a ceiling per run. It refuses tables that set gc.enabled to false. Orphan removal is off by default, and starts as a dry run when you enable it."
 link = "docs/orphans/"
 
 [[extra.faq]]

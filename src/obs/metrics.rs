@@ -1,35 +1,16 @@
-//! Prometheus metrics.
+//! Prometheus metrics, wired as a [`MaintenanceObserver`].
 //!
-//! Wired as a [`MaintenanceObserver`], because that is already the hook every
-//! operation reports through — a metrics recorder is exactly the case the hook
-//! exists for, and building it any other way would mean two paths to the same
-//! facts.
+//! # Cardinality
 //!
-//! # Cardinality is the whole design
+//! Every label is bounded: catalog, namespace, operation, outcome. The **table**
+//! and the **policy rule** are absent on purpose — fifty thousand tables would
+//! mean fifty thousand series per metric. Per-table facts live in the audit
+//! trail.
 //!
-//! A time series is created per label combination and kept forever, so every
-//! label here is bounded: catalog, namespace, operation, outcome.
-//!
-//! Absent, and deliberately: the **table** and the **policy rule**. Both are
-//! unbounded — fifty thousand tables would mean fifty thousand series per
-//! metric, times the histogram's buckets. That is an outage of the monitoring
-//! system, caused by the tool meant to be watching it.
-//!
-//! Per-table facts live in the audit trail, which has no cardinality budget.
-//! Metrics answer "is maintenance working"; the audit trail answers "what
-//! happened to this table".
-//!
-//! ## The namespace label is capped, not assumed bounded
-//!
-//! "A warehouse has tens of namespaces" is an assumption, and it is wrong for
-//! exactly the layouts that need maintenance most: one per tenant, or per day.
-//! Left unbounded, `namespace` reproduces the table-label outage one level up.
-//!
-//! So the first [`MAX_NAMESPACE_SERIES`] namespaces a process observes keep
-//! their own series and later ones fold into [`OVERFLOW_NAMESPACE`], reported
-//! once. First-come is arbitrary but *stable*: a namespace does not move between
-//! its own series and the shared one partway through a run, so a counter cannot
-//! appear to stop.
+//! `namespace` is capped, because one namespace per tenant or per day is a common
+//! layout. The first [`MAX_NAMESPACE_SERIES`] a process observes keep their own
+//! series and later ones fold into [`OVERFLOW_NAMESPACE`], reported once. A
+//! namespace never moves between the two, so a counter cannot appear to stop.
 
 use std::sync::Arc;
 
@@ -328,13 +309,18 @@ impl MaintenanceObserver for Metrics {
         }
     }
 
-    async fn deleting_files(&self, ctx: OperationContext<'_>, paths: &[String]) {
+    async fn deleting_files(
+        &self,
+        ctx: OperationContext<'_>,
+        paths: &[String],
+    ) -> crate::Result<()> {
         // Counted when the deletion is announced rather than after it, so a run
         // that died mid-delete still shows the attempt — which is the number
         // worth alerting on.
         self.files_deleted
             .get_or_create(&self.work_labels(ctx))
             .inc_by(paths.len() as u64);
+        Ok(())
     }
 }
 
@@ -399,7 +385,8 @@ mod tests {
 
         metrics
             .deleting_files(ctx(&table), &["a".into(), "b".into(), "c".into()])
-            .await;
+            .await
+            .unwrap();
 
         let encoded = metrics.encode();
         assert!(
@@ -543,7 +530,10 @@ mod tests {
                 Duration::from_secs(1),
             )
             .await;
-        metrics.deleting_files(ctx(&table), &["a".into()]).await;
+        metrics
+            .deleting_files(ctx(&table), &["a".into()])
+            .await
+            .unwrap();
 
         let encoded = metrics.encode();
         assert!(
@@ -568,7 +558,10 @@ mod tests {
         // silently corrupt any `sum by (outcome)` an operator writes.
         let metrics = Metrics::new();
         let table = TableRef::new("prod", ["db"], "t");
-        metrics.deleting_files(ctx(&table), &["a".into()]).await;
+        metrics
+            .deleting_files(ctx(&table), &["a".into()])
+            .await
+            .unwrap();
 
         let encoded = metrics.encode();
         assert!(

@@ -44,7 +44,7 @@
     <div class="stat"><span class="stat__n">0</span><span class="stat__l">JVMs required</span></div>
     <div class="stat"><span class="stat__n">0</span><span class="stat__l">clusters to run</span></div>
     <div class="stat"><span class="stat__n">1</span><span class="stat__l">static binary</span></div>
-    <div class="stat"><span class="stat__n">8</span><span class="stat__l">checks before a delete</span></div>
+    <div class="stat"><span class="stat__n">10</span><span class="stat__l">checks before an orphan goes</span></div>
   </div>
 </section>
 
@@ -53,8 +53,8 @@
     <h2 class="section__title">Maintenance is a background tenant.</h2>
     <p class="section__lede">
       It never wins against a foreground writer and never corrupts one: triggers
-      instead of schedules, replan instead of retry, and eight independent checks
-      in front of every delete.
+      instead of schedules, replan instead of retry, and ten independent checks
+      in front of every orphan it deletes.
     </p>
 
     <div class="pillars">
@@ -91,10 +91,10 @@
       <article class="pillar">
         <h3>Deletion is the hard part</h3>
         <p>
-          Dry run by default, a hard 24-hour grace floor, unknown age treated as
-          young, segment-wise containment, no scanning around a nested table,
-          re-verification before deleting, a blast-radius ceiling, and a refusal when
-          listing and metadata share no file.
+          Dry run by default, a hard 24-hour grace floor, re-verification before
+          deleting, and a ceiling per run. Tables with
+          <code>gc.enabled = false</code> are left alone, because another table may
+          share their files.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/orphans.md') }}">The safety model →</a>
       </article>
@@ -190,7 +190,7 @@ skip  = true              # explicit exclusion beats implicit</code></pre>
     <div class="shapes">
       <article class="shape">
         <h3>Cron job</h3>
-        <p>One cycle, then exit. A Kubernetes <code>CronJob</code>, an ECS scheduled task, or a line in a crontab. Exits <code>2</code> when an operation failed or was refused.</p>
+        <p>One cycle, then exit. A Kubernetes <code>CronJob</code>, an ECS scheduled task, or a line in a crontab. Exits <code>2</code> when something failed, was refused or could not be examined.</p>
 <pre><code class="language-bash">bergman run \
   --config /etc/bergman.toml \
   --audit-log /var/log/bergman.jsonl</code></pre>

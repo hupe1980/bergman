@@ -1,29 +1,22 @@
 //! Reading a file group with its deletes applied, and writing it back.
 //!
-//! This is the only part of Bergman that touches data, and the only part that
-//! needs a query engine. The split of labour is deliberate, and each half is
-//! done by whichever component does it best:
-//!
 //! | Stage | Who | Why |
 //! |---|---|---|
-//! | Scan + **positional** deletes | upstream `ArrowReader` | A positional delete becomes a Parquet `RowSelection`, so deleted rows are never decoded. That beats any join. |
-//! | **Equality** deletes | `DataFusion` hash anti-join | Upstream applies these by building one predicate term *per delete row* and evaluating the tree against every batch — `data rows × delete rows`. A hash anti-join is their sum, and spills. |
+//! | Scan + **positional** deletes | upstream `ArrowReader` | A positional delete becomes a Parquet `RowSelection`, so deleted rows are never decoded. |
+//! | **Equality** deletes | `DataFusion` hash anti-join | Upstream evaluates one predicate term *per delete row* against every batch — `data rows × delete rows`. A hash anti-join is their sum, and spills. |
 //! | Sort | `DataFusion` | Spills, so no group is too large to sort. |
-//! | Write | upstream `RollingFileWriter` | Produces real Iceberg `DataFile`s with full column metrics. |
+//! | Write | upstream `RollingFileWriter` | Real Iceberg `DataFile`s with full column metrics. |
 //!
 //! # The sequence-number rule is already applied
 //!
-//! An equality delete applies to a data file only when the delete's sequence
-//! number is *greater* than the data file's. It would be easy to assume Bergman
-//! must enforce that here, and wrong: upstream's scan already does it when it
-//! builds each task's delete list (`delete_file_index.rs`). So
-//! `FileScanTask::deletes` holds exactly the deletes that apply to that file,
-//! and the anti-join is a plain equality join with no sequence column.
+//! An equality delete applies only to data files with a *lower* sequence number.
+//! Upstream's scan enforces that when it builds each task's delete list
+//! (`delete_file_index.rs`), so `FileScanTask::deletes` holds exactly the deletes
+//! that apply and the anti-join needs no sequence column.
 //!
-//! That is also why tasks are grouped by their delete set below rather than
-//! joined all at once: two data files in one group can have *different*
-//! applicable delete sets, and anti-joining a file against a delete that does
-//! not apply to it would remove rows that are still live.
+//! Tasks are grouped by their delete set because two files in one group can have
+//! *different* ones, and anti-joining a file against a delete that does not apply
+//! to it would remove live rows.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +34,7 @@ use datafusion::prelude::{Expr, SessionContext, binary_expr};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::io::FileIO;
+use iceberg::metadata_columns::RESERVED_FIELD_ID_FILE;
 use iceberg::scan::FileScanTask;
 use iceberg::spec::DataContentType;
 use iceberg::table::Table;
@@ -276,6 +270,17 @@ async fn bucket_frame(
     {
         let delete_table = format!("{DELETE_TABLE}_{index}_{set}");
         let delete_tasks = delete_scan_tasks(table, &deletes, &join_columns)?;
+        // A key that read back as null would match nothing, and every row the
+        // delete hides would come back.
+        let (delete_tasks, misread) =
+            super::source::sift(table.file_io(), delete_tasks, tuning.read_concurrency).await?;
+        if let Some(why) = misread.first() {
+            return Err(Error::refused(
+                "compact",
+                table.identifier().to_string(),
+                format!("equality delete {why}"),
+            ));
+        }
         let delete_rows = read_tasks(table, delete_tasks, tuning)?;
 
         ctx.register_table(&delete_table, streaming_table(delete_rows)?)
@@ -386,9 +391,19 @@ fn session(memory_budget: u64, parallelism: usize) -> Result<SessionContext> {
 ///
 /// Sized to be generous and still cheap: over-fetching costs bandwidth that is
 /// already being paid to read the file.
-const PARQUET_FOOTER_HINT: usize = 64 * 1024;
+pub(super) const PARQUET_FOOTER_HINT: usize = 64 * 1024;
 
-/// Read a set of scan tasks through upstream's Arrow reader.
+/// Read a set of scan tasks through upstream's Arrow reader, every column
+/// resolved by field id.
+///
+/// The extra `_file` column is what guarantees that. `iceberg` 0.11.0 compares a
+/// file's columns with the requested ones by *name and position* first, and
+/// relabels them in place when only names seem to differ — which, for a file
+/// whose columns are in another order, files each value under its neighbour's
+/// name. No Parquet column has `_file`'s run-end-encoded type, so a projection
+/// that contains it never compares as a relabelling and always takes the path
+/// that looks each field id up. The column is constant, costs no I/O, and
+/// [`conform`] drops it.
 fn read_tasks(
     table: &Table,
     tasks: Vec<FileScanTask>,
@@ -408,6 +423,14 @@ fn read_tasks(
             .map_err(|e| Error::Storage(Box::new(e)))?,
     );
 
+    let tasks: Vec<FileScanTask> = tasks
+        .iter()
+        .map(|task| {
+            let mut projection = task.project_field_ids().to_vec();
+            projection.push(RESERVED_FIELD_ID_FILE);
+            super::retask(task, task.deletes().to_vec(), projection)
+        })
+        .collect::<Result<_>>()?;
     let task_stream = futures::stream::iter(tasks.into_iter().map(Ok)).boxed();
     let reader = ArrowReaderBuilder::new(file_io, runtime)
         // Reading a file group is latency-bound, not CPU-bound: upstream
@@ -434,7 +457,8 @@ fn read_tasks(
     )))
 }
 
-/// Bring a batch to exactly the declared schema.
+/// Bring a batch to exactly the declared schema, dropping the `_file` column
+/// [`read_tasks`] added after it.
 ///
 /// Upstream's reader is free to encode a column more compactly than its
 /// declared type — an inherited `_last_updated_sequence_number` is one value
@@ -447,17 +471,14 @@ fn conform(
     batch: datafusion::arrow::array::RecordBatch,
     declared: &ArrowSchemaRef,
 ) -> datafusion::error::Result<datafusion::arrow::array::RecordBatch> {
-    if batch.schema().fields() == declared.fields() {
-        return Ok(batch);
-    }
     // A batch with a different number of columns is a different projection,
     // not a different encoding; pairing its columns with the declared fields
     // by position would write one column's values under another's name.
-    if batch.num_columns() != declared.fields().len() {
+    if batch.num_columns() != declared.fields().len() + 1 {
         return Err(datafusion::error::DataFusionError::Internal(format!(
             "the reader produced {} columns where the scan declared {}",
             batch.num_columns(),
-            declared.fields().len()
+            declared.fields().len() + 1
         )));
     }
     let columns = declared
@@ -955,27 +976,17 @@ mod tests {
 
     #[tokio::test]
     async fn the_equality_delete_join_is_a_hash_join() {
-        // The load-bearing assumption of the whole dependency. Bergman carries
-        // `DataFusion` for exactly one reason: upstream applies equality deletes
-        // by ANDing one predicate term per delete row and evaluating the tree
-        // against every batch, which is work proportional to `data rows ×
-        // delete rows`. A hash anti-join is proportional to their sum.
+        // `DataFusion` is a dependency for one reason: a hash anti-join costs
+        // `data rows + delete rows`, where upstream's predicate tree costs their
+        // product.
         //
-        // But `join_on` does not build an equijoin. It puts every expression in
-        // the join *filter* with no join keys, and it is an optimizer rule
-        // (`ExtractEquijoinPredicate`) that turns `IS NOT DISTINCT FROM` back
-        // into keys plus `NullEquality::NullEqualsNull`. That rule converts only
-        // "when there are NO equijoin predicates, to be conservative" — so a
-        // plan that ever grew an ordinary `=` alongside, or a DataFusion release
-        // that tightened the guard, would silently fall back to
-        // `NestedLoopJoinExec` and restore the quadratic behaviour the
-        // dependency exists to escape. Nothing would fail; delete-heavy
-        // partitions would just stop finishing.
-        //
-        // So the physical plan is asserted, on one column and on several.
-        // Both widths, because widening the plan is what introduces
-        // `RepartitionExec` between the scan and the join — the place a join
-        // could quietly become something else.
+        // `join_on` puts every expression in the join *filter*, and the optimizer
+        // rule `ExtractEquijoinPredicate` turns `IS NOT DISTINCT FROM` back into
+        // keys — but only when there is no other equijoin predicate. A plan that
+        // grew an ordinary `=`, or a release that tightened that guard, would fall
+        // back to `NestedLoopJoinExec` with no error. So the physical plan is
+        // asserted, on one column and on several, at both widths: widening the
+        // plan is what puts `RepartitionExec` between the scan and the join.
         for parallelism in [1usize, 4] {
             for columns in [&["id"][..], &["id", "region"][..]] {
                 let plan = anti_join_plan(columns, parallelism).await;

@@ -1,7 +1,10 @@
 +++
 title = "Snapshots"
-description = "Expiring snapshots, what upstream decides, and reclaiming the files expiration leaves behind."
+description = "How to expire Apache Iceberg snapshots without Spark: retention settings, tags and branches, and reclaiming the files expiration leaves behind."
 weight = 6
+
+[extra]
+seo_title = "Expire Apache Iceberg snapshots without Spark"
 +++
 Every Iceberg commit adds a snapshot, and nothing removes them until something
 expires them. A table written every minute gains 1,440 a day, each with a
@@ -18,6 +21,14 @@ delete_files = false     # reclaim storage during expiration
 
 Metadata-only expiration is **on by default**; it writes no data files.
 Deleting the files it orphans is opt-in.
+
+Two things turn it off for a table, each with a note in `bergman plan`:
+
+- **`gc.enabled = false`** on the table: another table may read the same files.
+- **A retention property that cannot be parsed**, such as
+  `history.expire.max-snapshot-age-ms = 90d`. Falling back to five days would
+  expire what the owner meant to keep. A rule that states the setting itself
+  decides instead.
 
 ## Bergman does not choose the snapshots
 
@@ -59,8 +70,8 @@ went.
   [ok] expire-snapshots: 58 snapshots expired, 12043 files deleted
 ```
 
-Every file is re-checked for containment inside the table location. A file that
-will not delete is reported as a leak, not a failure — the metadata commit
+Every file is re-checked for containment inside the table location; the report
+counts those left alone for being outside it. A file that will not delete is reported as a leak, not a failure — the metadata commit
 already succeeded.
 
 ### One deleter, one safety model
@@ -96,11 +107,25 @@ reported as a conflict, not a failure:
 Each retry **reloads the table** rather than re-submitting — see
 [Architecture](@/docs/architecture.md#commits).
 
+## Streaming writers keep their place {#sinks}
+
+Flink's sink and the Kafka Connect sink record how far they got in the summary of
+their last snapshot, and after a restart they look for it by walking back from the
+head. A snapshot that has expired ends that walk, and a sink that finds nothing
+commits the same data again (Iceberg `main`, read 2026-12-27).
+
+Every snapshot Bergman adds repeats the nearest such entry
+(`flink.max-committed-checkpoint-id` with its job, `kafka.connect.offsets.*`), so
+compacting and expiring a table while its sink is idle does not lose it. Two cases
+remain: several Flink jobs writing one branch, where only the last to commit is
+carried, and other engines' commits, which carry nothing. For those, keep
+`max_age` longer than a sink can be stopped.
+
 ## Metadata files
 
 Old `metadata.json` files are governed by Iceberg's
-`write.metadata.delete-after-commit.enabled`, applied at commit time. Every `metadata.json` the metadata log names is reachable.
-Expiration's cleanup never deletes one, even one that leaves the log
+`write.metadata.delete-after-commit.enabled`, applied at commit time. Every
+`metadata.json` the metadata log names is reachable. Expiration's cleanup never deletes one, even one that leaves the log
 mid-operation, since that would race the catalog; the orphan scanner reclaims
 them behind its grace period.
 

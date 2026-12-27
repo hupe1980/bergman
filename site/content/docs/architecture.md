@@ -1,7 +1,10 @@
 +++
 title = "Architecture"
-description = "How a table becomes a plan, how a plan becomes a commit, and why a conflict means replan rather than retry."
+description = "How Bergman turns an Iceberg table into a plan and a plan into a commit, and why a conflict means replanning rather than retrying."
 weight = 20
+
+[extra]
+seo_title = "How Bergman plans and commits Iceberg maintenance"
 +++
 Bergman is one crate with layered modules and a binary that composes them — no
 planner service, work queue or worker tier.
@@ -110,20 +113,13 @@ Partition identity comes from the **manifests**, not the scan: upstream leaves
 `FileScanTask::partition_spec` as `None`, and each manifest carries exactly one
 spec.
 
-Compaction is the only operation that reads and writes data:
-
-| Stage | Who | Why |
-|---|---|---|
-| Scan | upstream `ArrowReader` | Vectorized and Iceberg-correct |
-| **Positional** deletes | upstream `ArrowReader` | A Parquet row selection: deleted rows are never decoded |
-| **Equality** deletes | DataFusion hash anti-join | Upstream's path is `data rows × delete rows`; a hash join is their sum, and spills |
-| Sort | DataFusion | Spills |
-| Write | upstream `RollingFileWriter` | Real `DataFile`s with full column metrics |
+Compaction is the only operation that reads and writes data. Upstream scans,
+applies positional deletes and writes; DataFusion applies equality deletes and
+sorts ([stage by stage](@/docs/compaction.md#query-engine)).
 
 Files are bucketed by which deletes apply to them (`FileScanTask::deletes`), and
 buckets are unioned before the sort, so output is ordered globally rather than in
-runs. A build without the `compaction` feature has no compaction. See
-[Compaction](@/docs/compaction.md#query-engine).
+runs.
 
 ## The commit layer {#commit-layer}
 
@@ -134,7 +130,8 @@ file. Bergman builds the commit itself instead of forking upstream:
 
 - **Everything a commit is made of** comes from upstream's public writers —
   `ManifestWriterBuilder`, `ManifestListWriter`, `Snapshot::builder`,
-  `TableUpdate`, `TableRequirement`.
+  `TableUpdate`, `TableRequirement`. A fork would do it too, but Cargo rejects
+  git dependencies on crates.io.
 - **Only delivery** is Bergman's: a `POST` of `{identifier, requirements,
   updates}` to the table endpoint, with the routing prefix discovered from
   `/v1/config`. The bytes are those `iceberg-catalog-rest` would send.
@@ -161,9 +158,8 @@ broken:
    table's `next-row-id`. An added v3 data file without the lineage columns is
    refused by name. See [Compaction](@/docs/compaction.md#format-v3).
 
-The snapshot producer also refuses encrypted tables, and replacing files across a
-[schema change that could be misread](@/docs/compaction.md#schema-changes). Bergman maintains only
-`main`: a table whose current snapshot is not `main`'s head is refused.
+The snapshot producer also refuses encrypted tables and tables whose manifests
+or equality deletes `iceberg` 0.11.0 [misreads](@/docs/status.md#limits). Bergman maintains only `main`: a table whose current snapshot is not `main`'s head is refused.
 
 ### Re-packing manifests clusters by partition
 
@@ -204,3 +200,9 @@ upstream's catalog client do not carry Bergman's run id (see
 | `Terminal` | Will fail identically forever. |
 
 Refusals are `Terminal` and carry a reason.
+
+A commit whose answer was lost — a 500, 502 or 504, or a connection that broke
+after the request went out — may have been applied. Bergman reloads the table and
+looks for the snapshot it offered: found, the operation succeeded; not found, it
+failed with `Error::CommitUnknown`. It is never sent again blindly, and the files
+it wrote are left for the orphan scanner.

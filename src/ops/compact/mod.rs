@@ -1,42 +1,29 @@
 //! Compaction: rewriting a partition's small files, with its delete files
 //! applied.
 //!
-//! The commit half lives in [`crate::commit`]; this is the data half. Reading
-//! is upstream's scan pipeline for the data and the **positional** deletes —
-//! which become a Parquet row selection, so a deleted row is never decoded —
-//! and Bergman's own hash anti-join for the **equality** deletes (see the
-//! `rewrite` submodule). What reaches the writer is surviving rows, and writing
-//! them back at a higher sequence number is what retires the delete files.
+//! This is the data half; the commit half is [`crate::commit`]. Upstream's scan
+//! reads the data and applies **positional** deletes; a hash anti-join applies
+//! **equality** deletes (see the `rewrite` submodule). Writing the surviving
+//! rows back at a higher sequence number retires the delete files.
 //!
-//! # The four rules that matter
+//! # The rules
 //!
-//! 1. **Only the files a rewrite would improve are read.** A partition earns a
-//!    rewrite as a whole, but the files already at the right size gain nothing
-//!    from being read and written back. Rewriting them is not incorrect, just
-//!    enormously expensive.
-//!
-//! 2. **A rewrite may remove a delete file only if every data file that delete
-//!    file applies to is inside the group being rewritten.** A delete file
-//!    shared with a file outside the group is still doing work for that file,
-//!    and dropping it resurrects the rows it was hiding. That is why planning
-//!    happens over the *whole* table before anything is rewritten: the question
-//!    "does this delete file apply anywhere else?" cannot be answered from
-//!    inside the group.
-//!
-//! 3. **Rows in equal rows out.** Every group checks the read side — what the
-//!    pipeline streamed against what the input manifests said — *and* the write
-//!    side — what the output files hold against what reached the writer — and
-//!    refuses to commit when either disagrees. Both are metadata, so both are
-//!    free. A rewrite that silently lost rows looks exactly like one that
-//!    worked, and the table it produces is wrong forever.
-//!
-//! 4. **A group never spans partition specs, and never rewrites files written
-//!    under a spec other than the table's current one.** Output is written
-//!    under the current spec; claiming it replaces files partitioned
-//!    differently would mis-file every row in it.
+//! 1. **Only the files a rewrite would improve are read.**
+//! 2. **A delete file is removed only if every data file it applies to is inside
+//!    the group being rewritten.** Dropping a shared one resurrects the rows it
+//!    hides elsewhere, which is why the *whole* table is planned first.
+//! 3. **The row count must match on both sides**: rows streamed against the input
+//!    manifests, and rows in the output files against rows that reached the
+//!    writer. A mismatch refuses the commit.
+//! 4. **A group never spans partition specs, and never rewrites files of a
+//!    superseded one.** Output is written under the current spec, so replacing
+//!    files partitioned differently would mis-file every row.
+//! 5. **A file that would be read back wrong is left alone** (see the `source`
+//!    submodule). The files beside it are still rewritten.
 
 mod manifest_entry;
 mod rewrite;
+mod source;
 mod writer;
 
 use std::collections::{HashMap, HashSet};
@@ -85,7 +72,7 @@ struct CompactOutcome {
     bytes_read: u64,
     // Bytes written.
     bytes_written: u64,
-    // Groups skipped, with the reason.
+    // Groups skipped and files left out, with the reason.
     skipped: Vec<String>,
     // Why the first group that did not land did not.
     failure: Option<Failure>,
@@ -115,6 +102,19 @@ impl CompactOutcome {
             Failure::Conflict => format!("{what}: {error}; will replan next cycle"),
             _ => format!("{what}: {error}"),
         });
+    }
+
+    /// Record the files a group could not take.
+    ///
+    /// A refusal of theirs, and not a failed group: it was decided from their
+    /// footers, before any data was read, and says nothing about the next group.
+    fn leave_out(&mut self, group: &str, files: &[String]) {
+        let Some(first) = files.first() else { return };
+        self.failure = self.failure.max(Some(Failure::Refused));
+        self.skipped.push(format!(
+            "{group}: {} files left as they are, {first}",
+            files.len()
+        ));
     }
 }
 
@@ -391,9 +391,9 @@ async fn compact(
     // data. A table whose manifests are encrypted is refused by name here as
     // well as in the planner.
     env.require_readable_manifests("compact")?;
-
-    if let Some(hazard) = crate::health::schema_hazard(metadata) {
-        return Err(Error::refused("compact", table_ref, hazard));
+    env.require_partition_values("compact")?;
+    if let Some(reason) = crate::health::missed_deletes(table).await? {
+        return Err(Error::refused("compact", table_ref, reason));
     }
 
     // Iceberg's data file formats are Parquet, Avro and ORC. Bergman handles
@@ -470,6 +470,10 @@ async fn compact(
     for group in &groups {
         match job.rewrite_and_commit(&state, group).await {
             Ok(Some(stats)) => {
+                outcome.leave_out(&group.to_string(), &stats.left_out);
+                if stats.files_removed == 0 {
+                    continue;
+                }
                 outcome.groups += 1;
                 touched.insert(group.partition.clone());
                 outcome.files_removed += stats.files_removed;
@@ -581,7 +585,7 @@ fn describe(outcome: &CompactOutcome) -> OperationResult {
     }
     if !outcome.skipped.is_empty() {
         parts.push(format!(
-            "{} groups skipped ({})",
+            "{} skipped ({})",
             outcome.skipped.len(),
             outcome.skipped[0]
         ));
@@ -604,6 +608,9 @@ fn describe(outcome: &CompactOutcome) -> OperationResult {
 
 #[derive(Default)]
 struct GroupStats {
+    /// Input files left where they are, each with the reason. With no
+    /// `files_removed` beside them, that is all the group came to.
+    left_out: Vec<String>,
     files_removed: usize,
     deletes_retired: usize,
     files_written: usize,
@@ -717,21 +724,15 @@ impl Job<'_> {
             }
         }
 
-        // Best value first, because a cycle can end before it runs out of
-        // groups — a window closing, the byte budget spent, a `kill -9` — and
-        // what has been committed by then is what it achieved.
+        // Best value first, because a cycle can end before it runs out of groups.
+        // Greedy by density, benefit over cost, is the standard approximation of
+        // the knapsack this is.
         //
-        // That is a knapsack: benefit against cost, under a byte budget. Greedy
-        // by density is its standard approximation, and ranking on benefit alone
-        // would make cost irrelevant (D30 in the architecture notes).
-        //
-        // Compared by cross-multiplication rather than as a ratio: exact, and
-        // total, which `sort_by` requires and `f64` cannot promise. `u128`
-        // because benefit × bytes can exceed `u64`. Ties break to the partition
-        // key and index, so two runs of an unchanged table agree.
-        //
-        // Decorated once rather than recomputed in the comparator, which would
-        // allocate a set per comparison.
+        // Compared by cross-multiplication: exact, and total, which `sort_by`
+        // requires and `f64` cannot promise. `u128` because benefit × bytes can
+        // exceed `u64`. Ties break to the partition key and index, so two runs of
+        // an unchanged table agree. Decorated once, because recomputing in the
+        // comparator would allocate a set per comparison.
         let mut ranked: Vec<(u64, u64, FileGroup)> = groups
             .into_iter()
             .map(|g| (g.benefit(self.settings), g.bytes().max(1), g))
@@ -875,11 +876,6 @@ impl Job<'_> {
             return Ok(None);
         }
 
-        let in_group: HashSet<String> = tasks
-            .iter()
-            .map(|t| normalize(t.data_file_path()))
-            .collect();
-
         // A group must never span partition specs: output goes out under one
         // spec, and a commit claiming it replaces files partitioned differently
         // mis-files every row in it.
@@ -899,27 +895,29 @@ impl Job<'_> {
             ));
         }
 
-        // Every file this group would read has to be one the reader can read.
-        // Upstream's `ArrowReader` opens a Parquet stream whatever a task's
-        // `data_file_format` says, so an Avro or ORC file reaches it as a
-        // failure to find a Parquet footer — a baffling error where a named
-        // refusal belongs. A table can hold such files even when it writes
-        // Parquet today: `write.format.default` describes the *next* file, not
-        // the ones already there.
-        if let Some(other) = tasks
-            .iter()
-            .find(|t| t.data_file_format() != DataFileFormat::Parquet)
-        {
-            return Err(Error::refused(
-                "compact",
-                table_ref,
-                format!(
-                    "{group} holds a {:?} data file ({}); Bergman reads only Parquet",
-                    other.data_file_format(),
-                    other.data_file_path()
-                ),
-            ));
+        // Every file this group reads has to be one the reader reads correctly.
+        // One that it would not is left where it is, by name, and costs the
+        // files beside it nothing: a delete file it shares with them is then
+        // still needed, which the rule below sees because the file is no longer
+        // in the group.
+        let (readable, left_out) = source::sift(
+            table.file_io(),
+            tasks.to_vec(),
+            self.tuning.read_concurrency,
+        )
+        .await?;
+        if !left_out.is_empty() && !self.worth_rewriting(&readable.iter().collect::<Vec<_>>()) {
+            return Ok(Some(GroupStats {
+                left_out,
+                ..Default::default()
+            }));
         }
+        let tasks = readable.as_slice();
+
+        let in_group: HashSet<String> = tasks
+            .iter()
+            .map(|t| normalize(t.data_file_path()))
+            .collect();
 
         // The same rule for the delete files that apply to the group, as the
         // manifest entry records each one's format. Reading a delete file
@@ -1058,13 +1056,20 @@ impl Job<'_> {
             .filter(|r| !r.is_blob())
             .map(|r| r.path.clone())
             .collect();
-        self.observer.deleting_files(self.ctx, &announced).await;
+        self.observer.deleting_files(self.ctx, &announced).await?;
 
-        self.committer
-            .commit(self.ident, requirements, updates, self.ctx)
-            .await?;
+        crate::ops::commit(
+            self.committer,
+            self.loader,
+            self.ident,
+            requirements,
+            updates,
+            self.ctx,
+        )
+        .await?;
 
         Ok(Some(GroupStats {
+            left_out,
             files_removed: tasks.len(),
             deletes_retired: retirable.len(),
             files_written,
@@ -1127,10 +1132,16 @@ impl Job<'_> {
             .filter(|r| !r.is_blob())
             .map(|r| r.path.clone())
             .collect();
-        self.observer.deleting_files(self.ctx, &announced).await;
-        self.committer
-            .commit(self.ident, requirements, updates, self.ctx)
-            .await?;
+        self.observer.deleting_files(self.ctx, &announced).await?;
+        crate::ops::commit(
+            self.committer,
+            self.loader,
+            self.ident,
+            requirements,
+            updates,
+            self.ctx,
+        )
+        .await?;
 
         Ok(dangling.len())
     }
@@ -1146,33 +1157,22 @@ fn has_deletes(chunk: &[&FileScanTask]) -> bool {
 
 /// What the manifests say a group's rewrite should produce: a closed interval.
 ///
-/// A rewrite can only ever *remove* rows, and it can only remove rows a delete
-/// file names. Those two facts give a floor and a ceiling, and checking both is
-/// what makes the contract mean something on the tables it matters for:
+/// A rewrite can only remove rows, and only rows a delete file names:
 ///
 /// - **Ceiling** — every row read, from every input. Exceeding it means rows
-///   were duplicated, which is what a scan side executed twice looks like.
+///   were duplicated.
 /// - **Floor** — the rows of the inputs that **no delete file applies to**.
-///   Nothing in the pipeline is allowed to drop those, whatever happens to
-///   their neighbours.
+///   Nothing may drop those.
 ///
-/// The floor is the half that earns its keep. With no delete applying, floor and
-/// ceiling coincide and the check is an equality — the strongest claim metadata
-/// supports. The moment a single delete file applies, a ceiling-only check stops
-/// detecting row *loss* entirely: a rewrite that silently dropped every row
-/// would sit comfortably under it. That would leave the weakest check on
-/// precisely the streaming and CDC tables this engine exists for.
+/// With no delete applying the two coincide and the check is an equality. A
+/// ceiling alone would stop detecting row *loss* as soon as one delete applied.
 ///
-/// The exact figure remains unknowable, and deliberately so: a delete file's
-/// `record_count` is an upper bound on what it removes — the same row may be
-/// named twice, and a positional delete may name a row already gone — so
-/// subtracting it would fail honest rewrites. Partitioning the inputs into
-/// "deletes apply" and "deletes do not" needs no such guess, because
-/// `FileScanTask::deletes` is exact per file.
+/// The exact figure is unknowable: a delete file's `record_count` is an upper
+/// bound on what it removes, so subtracting it would fail honest rewrites.
+/// `FileScanTask::deletes` is exact per file, so the floor needs no estimate.
 ///
 /// `None` when the scan reported no record count for some input, which happens
-/// when a task covers part of a file. Checking a number that was never complete
-/// would fail every rewrite of such a table.
+/// when a task covers part of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExpectedRows {
     /// Rows that no delete file can remove, so none may go missing.

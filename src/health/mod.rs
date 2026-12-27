@@ -12,11 +12,9 @@
 //! numbers against a resolved policy.
 
 mod analyze;
-mod evolution;
 mod partition;
 
 pub use analyze::analyze;
-pub use evolution::schema_hazard;
 pub use partition::{Eligible, PartitionHealth, PartitionKey, UNPARTITIONED, partition_path};
 
 use std::time::Duration;
@@ -79,34 +77,121 @@ pub struct TableHealth {
     /// and one of them is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
-    /// Why this table's data files cannot be rewritten under its current
-    /// schema, if they cannot. See [`schema_hazard`].
+    /// Why this table's partition values cannot be read back, if they cannot.
+    /// See [`misread_partitions`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_hazard: Option<String>,
+    pub misread_partitions: Option<String>,
+    /// Why the scan does not see every delete that applies, if it does not. See
+    /// [`missed_deletes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_deletes: Option<String>,
+    /// Why nothing may delete this table's files, if nothing may. See
+    /// [`gc_disabled_reason`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_disabled: Option<String>,
+}
+
+/// Why this table's partition values cannot be read back, if they cannot.
+///
+/// Avro allows only letters, digits and underscores in a name, so Java writes a
+/// partition field called `user.id_bucket` as `user_x2Eid_bucket`. `iceberg`
+/// 0.11.0 looks the original up, does not find it, and returns null for every
+/// value in a v1 or v2 manifest. Writing those entries back would make the nulls
+/// permanent, and every reader would prune the files. Fixed upstream after
+/// 0.11.0 (apache/iceberg-rust#3566, merged 2026-12-14).
+///
+/// On v3 the same lookup is an error instead, which [`unreadable_reason`]
+/// covers.
+pub fn misread_partitions(metadata: &iceberg::spec::TableMetadata) -> Option<String> {
+    metadata
+        .partition_specs_iter()
+        .flat_map(|spec| spec.fields())
+        .find(|field| !is_avro_name(&field.name))
+        .map(|field| {
+            format!(
+                "partition field {:?} is not a valid Avro name, and iceberg 0.11.0 reads its \
+                 values back as null",
+                field.name
+            )
+        })
+}
+
+/// Java's `AvroSchemaUtil.validAvroName`.
+fn is_avro_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Why a scan of this table misses deletes that apply, if it does.
+///
+/// An equality delete stored under an unpartitioned spec applies to the whole
+/// table, and a spec whose every field is `void` is unpartitioned — what a v1
+/// table is left with when its partitioning is dropped. `iceberg` 0.11.0 counts
+/// only a spec with no fields, so such a delete is not applied to files under
+/// any other spec, and compacting those would bring its rows back. Fixed
+/// upstream after 0.11.0 (apache/iceberg-rust#3449, merged 2026-12-10).
+///
+/// Reads the manifest list, and only for a table that has such a spec. The list
+/// does not say which kind of delete a manifest holds, so a table with only
+/// positional ones there is refused as well.
+pub async fn missed_deletes(table: &iceberg::table::Table) -> crate::error::Result<Option<String>> {
+    let metadata = table.metadata();
+    let all_void: Vec<i32> = metadata
+        .partition_specs_iter()
+        .filter(|spec| spec.is_unpartitioned() && !spec.fields().is_empty())
+        .map(|spec| spec.spec_id())
+        .collect();
+    let Some(snapshot) = metadata.current_snapshot() else {
+        return Ok(None);
+    };
+    if all_void.is_empty() || metadata.partition_specs_iter().len() < 2 {
+        return Ok(None);
+    }
+    let list = crate::catalog::read::manifest_list(table, snapshot).await?;
+    let hidden = list.entries().iter().find(|m| {
+        m.content == iceberg::spec::ManifestContentType::Deletes
+            && all_void.contains(&m.partition_spec_id)
+    });
+    Ok(hidden.map(|manifest| {
+        format!(
+            "delete files are stored under partition spec {}, whose every field is void; they \
+             apply to the whole table and iceberg 0.11.0 does not apply them to files under \
+             another spec",
+            manifest.partition_spec_id
+        )
+    }))
+}
+
+/// Why this table's files and snapshots must be kept, if they must.
+///
+/// `gc.enabled = false` is how a table's owner says that another table may read
+/// the same files — a snapshot or a clone made without copying data — so a file
+/// this table no longer names may still be live. Iceberg's own actions refuse
+/// both snapshot expiration and orphan removal on such a table.
+///
+/// Anything but `true` counts as off, which is how Java reads the property and
+/// the side to err on: a typo in a safety switch must not switch it off.
+pub fn gc_disabled_reason(metadata: &iceberg::spec::TableMetadata) -> Option<String> {
+    let value = metadata.properties().get("gc.enabled")?;
+    (!value.trim().eq_ignore_ascii_case("true")).then(|| {
+        format!(
+            "the table sets gc.enabled = {value:?}, which says another table may use its \
+             files; nothing it no longer references may be expired or deleted"
+        )
+    })
 }
 
 /// Why Bergman cannot read this table's manifests, if it cannot.
 ///
-/// Today there is one answer, and it is **encryption**. Iceberg native
-/// encryption went GA in Java 1.11.0: a table declaring `encryption.key-id`
-/// has its data files, its manifests *and its manifest lists* encrypted, with
-/// v3 metadata carrying the wrapped keys in `encryption-keys`. Upstream's
-/// readers decrypt only with a key-management client configured on the table,
-/// and Bergman configures none, so an encrypted manifest cannot be read.
+/// Either the table is **encrypted**, or it is a v3 table whose partition names
+/// fail the read ([`misread_partitions`]). A table declaring `encryption.key-id`
+/// has its data files, manifests *and manifest lists* encrypted. Upstream
+/// decrypts only with a key-management client, and Bergman configures none.
 ///
-/// **This is an operability refusal, not a safety one, and the difference is
-/// worth stating precisely.** Every manifest walk in Bergman is all-or-nothing
-/// — `reachability::compute` and the analyzer both `try_collect`, so one
-/// unreadable manifest aborts the whole computation rather than returning a
-/// short set. Nothing is ever deleted on the strength of a partial reading.
-/// What actually happens without this check is an opaque Avro parse failure,
-/// re-attempted every cycle, with `bergman plan` unable to say why. That is a
-/// violation of "nothing silent" rather than a data-loss path.
-///
-/// Detected from metadata Bergman already holds, so it costs nothing and needs
-/// no upgrade. Supporting such tables — rather than refusing them — becomes
-/// possible on `iceberg` 0.11.0, which reads and writes encrypted Puffin,
-/// Parquet, manifests and manifest lists.
+/// This refusal is about legibility, not safety: every manifest walk is
+/// all-or-nothing, so an unreadable manifest already aborts the operation.
+/// Without the check that shows up as an opaque Avro parse failure every cycle.
 pub fn unreadable_reason(metadata: &iceberg::spec::TableMetadata) -> Option<String> {
     let declares_key = metadata
         .properties()
@@ -120,6 +205,9 @@ pub fn unreadable_reason(metadata: &iceberg::spec::TableMetadata) -> Option<Stri
              that need no manifest can run"
                 .to_string(),
         );
+    }
+    if metadata.format_version() >= iceberg::spec::FormatVersion::V3 {
+        return misread_partitions(metadata);
     }
     None
 }

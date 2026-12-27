@@ -27,6 +27,10 @@ pub struct RunReport {
     /// Never silently dropped: a budget that truncated invisibly would make a
     /// partial run look like a complete one.
     pub deferred: Vec<TableRef>,
+    /// What could not be examined, and why. Carried from the plan: these need
+    /// attention as much as an operation that failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexamined: Vec<super::Unexamined>,
 }
 
 /// What happened to one table.
@@ -214,7 +218,7 @@ impl RunReport {
 
     /// Whether anything in this run needs an operator's attention.
     pub fn needs_attention(&self) -> bool {
-        self.operation_results().any(|r| r.needs_attention())
+        !self.unexamined.is_empty() || self.operation_results().any(|r| r.needs_attention())
     }
 
     fn operation_results(&self) -> impl Iterator<Item = &OperationResult> {
@@ -245,6 +249,9 @@ impl fmt::Display for RunReport {
         }
         if self.failed_count() > 0 {
             write!(f, ", {} failed", self.failed_count())?;
+        }
+        if !self.unexamined.is_empty() {
+            write!(f, ", {} could not be examined", self.unexamined.len())?;
         }
         if !self.deferred.is_empty() {
             write!(f, ", {} deferred (budget)", self.deferred.len())?;
@@ -290,6 +297,7 @@ mod tests {
                     .collect(),
             }],
             deferred: Vec::new(),
+            unexamined: Vec::new(),
         }
     }
 
@@ -314,6 +322,19 @@ mod tests {
         assert_eq!(r.conflicted_count(), 1);
         assert_eq!(r.failed_count(), 0);
         assert!(!r.needs_attention());
+    }
+
+    #[test]
+    fn what_could_not_be_examined_demands_attention() {
+        // Control: the same report without it does not.
+        let mut r = report(vec![]);
+        assert!(!r.needs_attention());
+        r.unexamined.push(crate::plan::Unexamined::table(
+            &TableRef::new("prod", ["db"], "t"),
+            "403 Forbidden",
+        ));
+        assert!(r.needs_attention());
+        assert!(r.to_string().contains("1 could not be examined"), "{r}");
     }
 
     #[test]

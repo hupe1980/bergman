@@ -82,7 +82,16 @@ pub trait MaintenanceObserver: Send + Sync + std::fmt::Debug {
     ///
     /// Called with the complete list *before* the first deletion, which is what
     /// makes the audit trail survive a crash halfway through.
-    async fn deleting_files(&self, _ctx: OperationContext<'_>, _paths: &[String]) {}
+    ///
+    /// An error stops the deletion: a file whose removal could not be recorded
+    /// is not removed.
+    async fn deleting_files(
+        &self,
+        _ctx: OperationContext<'_>,
+        _paths: &[String],
+    ) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// An observer that does nothing.
@@ -150,10 +159,15 @@ impl MaintenanceObserver for Observers {
         }
     }
 
-    async fn deleting_files(&self, ctx: OperationContext<'_>, paths: &[String]) {
+    async fn deleting_files(
+        &self,
+        ctx: OperationContext<'_>,
+        paths: &[String],
+    ) -> crate::Result<()> {
         for o in &self.0 {
-            o.deleting_files(ctx, paths).await;
+            o.deleting_files(ctx, paths).await?;
         }
+        Ok(())
     }
 }
 

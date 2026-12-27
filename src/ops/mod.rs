@@ -98,6 +98,36 @@ impl<'a> OpEnv<'a> {
             )),
         }
     }
+
+    /// Refuse an operation that writes manifest entries back, when their
+    /// partition values do not survive being read
+    /// ([`crate::health::misread_partitions`]).
+    pub fn require_partition_values(&self, operation: &'static str) -> crate::error::Result<()> {
+        match crate::health::misread_partitions(self.table.metadata()) {
+            None => Ok(()),
+            Some(reason) => Err(crate::error::Error::refused(
+                operation,
+                self.table_ref(),
+                reason,
+            )),
+        }
+    }
+
+    /// Refuse an operation that retires history or files, when the table says
+    /// others may still use them ([`crate::health::gc_disabled_reason`]).
+    ///
+    /// Asked of `table` rather than of the plan's copy, so that the caller can
+    /// ask again of the table it is about to delete from.
+    pub fn require_gc(&self, operation: &'static str, table: &Table) -> crate::error::Result<()> {
+        match crate::health::gc_disabled_reason(table.metadata()) {
+            None => Ok(()),
+            Some(reason) => Err(crate::error::Error::refused(
+                operation,
+                self.table_ref(),
+                reason,
+            )),
+        }
+    }
 }
 
 /// Loads a table's current state.
@@ -118,6 +148,38 @@ pub trait TableLoader: Send + Sync + std::fmt::Debug {
 impl TableLoader for Arc<dyn iceberg::Catalog> {
     async fn reload(&self, ident: &TableIdent) -> crate::error::Result<Table> {
         self.load_table(ident).await.map_err(Into::into)
+    }
+}
+
+/// Commit, and when the answer never came, go and look.
+///
+/// A gateway timeout says nothing about whether the catalog applied the commit.
+/// Reporting a failure would call a finished rewrite undone; sending it again
+/// would lose to itself and be reported as another writer's conflict. The
+/// snapshot's id settles it: Bergman chose it, so finding it in the table means
+/// the commit landed.
+pub(crate) async fn commit(
+    committer: &dyn crate::commit::TableCommitter,
+    loader: &dyn TableLoader,
+    ident: &TableIdent,
+    requirements: Vec<iceberg::TableRequirement>,
+    updates: Vec<iceberg::TableUpdate>,
+    ctx: crate::obs::OperationContext<'_>,
+) -> crate::error::Result<()> {
+    let ours = updates.iter().find_map(|update| match update {
+        iceberg::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
+        _ => None,
+    });
+    let outcome = committer.commit(ident, requirements, updates, ctx).await;
+    let (Err(crate::Error::CommitUnknown { detail, .. }), Some(ours)) = (&outcome, ours) else {
+        return outcome;
+    };
+    match loader.reload(ident).await {
+        Ok(table) if table.metadata().snapshot_by_id(ours).is_some() => {
+            tracing::info!(table = %ctx.table, detail, "the commit was applied after all");
+            Ok(())
+        }
+        _ => outcome,
     }
 }
 

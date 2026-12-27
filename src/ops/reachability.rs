@@ -29,6 +29,9 @@ pub struct ReachableSet {
     pub statistics_files: HashMap<String, u64>,
     /// Previous and current `metadata.json` files.
     pub metadata_json: HashSet<String>,
+    /// How the metadata spells a path that normalizing changed. The sets above
+    /// are for comparing; a file has to be deleted by the name it was given.
+    spelled: HashMap<String, String>,
 }
 
 impl ReachableSet {
@@ -54,14 +57,59 @@ impl ReachableSet {
             || self.metadata_json.contains(&normalized)
     }
 
+    /// The object keys of files recorded outside `location`'s bucket: the same
+    /// key there and here may be one object under two names.
+    pub fn keys_outside(&self, location: &str) -> HashSet<String> {
+        let location = normalize(location);
+        let bucket = authority(&location);
+        self.data_files
+            .keys()
+            .chain(self.metadata_files.keys())
+            .chain(self.statistics_files.keys())
+            .chain(&self.metadata_json)
+            .filter(|path| authority(path) != bucket)
+            .map(|path| object_key(path).to_string())
+            .collect()
+    }
+
+    /// A path of this set as the table's metadata records it.
+    pub fn as_recorded<'a>(&'a self, normalized: &'a str) -> &'a str {
+        self.spelled.get(normalized).map_or(normalized, |s| s)
+    }
+
     fn insert_metadata(&mut self, path: &str, size: Option<u64>) {
-        self.metadata_files.insert(normalize(path), size);
+        let normalized = self.remember(path);
+        self.metadata_files.insert(normalized, size);
+    }
+
+    /// Normalize a path, keeping the original where the two differ.
+    fn remember(&mut self, path: &str) -> String {
+        let normalized = normalize(path);
+        if normalized != path {
+            self.spelled.insert(normalized.clone(), path.to_string());
+        }
+        normalized
     }
 }
 
 /// A recorded size, which the spec stores signed.
 fn recorded(size: i64) -> u64 {
     size.max(0) as u64
+}
+
+/// The `scheme://bucket` a path starts with.
+fn authority(path: &str) -> &str {
+    path.strip_suffix(object_key(path)).unwrap_or(path)
+}
+
+/// What a path names inside its bucket, whatever the bucket is called.
+pub fn object_key(path: &str) -> &str {
+    let key = match path.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, key)| key),
+        // Hadoop writes a local path as `file:/…`.
+        None => path.strip_prefix("file:").unwrap_or(path),
+    };
+    key.trim_start_matches('/')
 }
 
 /// Normalize a path for comparison.
@@ -127,16 +175,16 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
     // Statistics and partition statistics, which expiration must also clean up
     // and the orphan scanner must never delete.
     for stats in metadata.statistics_iter() {
-        reachable.statistics_files.insert(
-            normalize(&stats.statistics_path),
-            recorded(stats.file_size_in_bytes),
-        );
+        let path = reachable.remember(&stats.statistics_path);
+        reachable
+            .statistics_files
+            .insert(path, recorded(stats.file_size_in_bytes));
     }
     for stats in metadata.partition_statistics_iter() {
-        reachable.statistics_files.insert(
-            normalize(&stats.statistics_path),
-            recorded(stats.file_size_in_bytes),
-        );
+        let path = reachable.remember(&stats.statistics_path);
+        reachable
+            .statistics_files
+            .insert(path, recorded(stats.file_size_in_bytes));
     }
 
     // Every `metadata.json` the log still names, plus the current one. These
@@ -233,7 +281,12 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
                 manifest
                     .entries()
                     .iter()
-                    .map(|e| (normalize(e.file_path()), e.data_file().file_size_in_bytes()))
+                    .map(|e| {
+                        (
+                            e.file_path().to_string(),
+                            e.data_file().file_size_in_bytes(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
         }
@@ -242,7 +295,10 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
     .try_collect()
     .await?;
 
-    reachable.data_files.extend(files.into_iter().flatten());
+    for (path, bytes) in files.into_iter().flatten() {
+        let path = reachable.remember(&path);
+        reachable.data_files.insert(path, bytes);
+    }
 
     Ok(reachable)
 }
@@ -268,6 +324,30 @@ pub fn is_inside(location: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_deleted_by_the_name_the_metadata_gives_it() {
+        let mut set = ReachableSet::default();
+        set.insert_metadata("s3a://b/wh//t/m.avro", None);
+        assert!(set.contains("s3://b/wh/t/m.avro"));
+        assert_eq!(
+            set.as_recorded("s3://b/wh/t/m.avro"),
+            "s3a://b/wh//t/m.avro"
+        );
+    }
+
+    #[test]
+    fn only_keys_recorded_in_another_bucket_are_outside() {
+        let mut set = ReachableSet::default();
+        for path in ["s3a://b/t/here", "s3://alias/t/there", "file:/t/local"] {
+            set.insert_metadata(path, None);
+        }
+        let outside = set.keys_outside("s3://b/t");
+        assert_eq!(
+            outside,
+            HashSet::from(["t/there".to_string(), "t/local".to_string()])
+        );
+    }
 
     #[test]
     fn scheme_aliases_normalize_together() {

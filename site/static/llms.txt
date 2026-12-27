@@ -4,6 +4,7 @@
 
 - Catalogs: any that speaks the Iceberg REST protocol. Storage: S3, Google Cloud Storage, Azure.
 - Iceberg format v1, v2 and v3, Parquet data files only.
+- Refused, with the reason named: encrypted tables, partition-spec migrations, any branch but `main`, and deleting where `gc.enabled = false`.
 - Install: `brew install hupe1980/tap/bergman`, `cargo install bergman`, or `ghcr.io/hupe1980/bergman`.
 - `bergman inspect`, `plan`, `why` and `policy` only read. `bergman run` and `bergman daemon` write.
 

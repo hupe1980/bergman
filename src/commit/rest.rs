@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
@@ -37,8 +38,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The HTTP client Bergman's own requests go through: commits, and the `OAuth2`
 /// exchange both clients' tokens come from.
-pub fn http_client() -> Result<Client> {
+///
+/// Sends every `header.<name>` property, as the read client does: a gateway that
+/// wants an API key wants it on commits too.
+pub fn http_client(properties: &HashMap<String, String>) -> Result<Client> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in properties
+        .iter()
+        .filter_map(|(key, value)| key.strip_prefix("header.").map(|name| (name, value)))
+    {
+        // The value may be a secret, so only the name is ever repeated.
+        let invalid = |_| Error::config(format!("header.{name} is not a valid HTTP header"));
+        let mut value = HeaderValue::from_str(value).map_err(|e| invalid(e.to_string()))?;
+        value.set_sensitive(true);
+        headers.insert(
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| invalid(e.to_string()))?,
+            value,
+        );
+    }
     Client::builder()
+        .default_headers(headers)
         .user_agent(concat!("bergman/", env!("CARGO_PKG_VERSION")))
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -131,12 +150,18 @@ impl RestCommitter {
     ///
     /// `warehouse` is sent to `/v1/config` when set, because a catalog serving
     /// several may return a different prefix per warehouse.
+    ///
+    /// `properties` are the catalog's own. What `/v1/config` answers is merged
+    /// around them the way the read client merges it — its `defaults` beneath,
+    /// its `overrides`, `uri` included, on top — because two clients that
+    /// disagreed would read from one place and commit to another.
     pub async fn connect(
         uri: &str,
         warehouse: Option<&str>,
+        properties: &HashMap<String, String>,
         tokens: Arc<TokenSource>,
     ) -> Result<Self> {
-        let client = http_client()?;
+        let client = http_client(properties)?;
         let uri = uri.trim_end_matches('/').to_string();
 
         // The warehouse is appended by hand rather than through `query`, which
@@ -175,13 +200,15 @@ impl RestCommitter {
             .await
             .map_err(|e| Error::config(format!("{uri}/v1/config is not valid JSON: {e}")))?;
 
-        // `overrides` wins over `defaults`: the specification defines overrides
-        // as values the client must use, and defaults as ones it may replace.
-        let prefix = config
+        let mut merged = config.defaults;
+        merged.extend(properties.clone());
+        merged.extend(config.overrides.clone());
+        let prefix = merged.get("prefix").cloned();
+        let client = http_client(&merged)?;
+        let uri = config
             .overrides
-            .get("prefix")
-            .or_else(|| config.defaults.get("prefix"))
-            .cloned();
+            .get("uri")
+            .map_or(uri, |moved| moved.trim_end_matches('/').to_string());
 
         let commits_supported = config
             .endpoints
@@ -211,6 +238,16 @@ impl RestCommitter {
     /// The routing prefix the catalog's `/v1/config` named, if it named one.
     pub fn prefix(&self) -> Option<&str> {
         self.prefix.as_deref()
+    }
+
+    /// Where the catalog is, after any `uri` its `/v1/config` moved it to.
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// The HTTP client commits go through, carrying the configured headers.
+    pub fn http(&self) -> Client {
+        self.client.clone()
     }
 
     /// Whether the catalog advertised support for table commits.
@@ -272,7 +309,8 @@ impl super::TableCommitter for RestCommitter {
         // reading a catalog's audit trail actually has.
         let request_id = ctx.run_id;
 
-        for attempt in 0..=MAX_THROTTLE_RETRIES {
+        let mut attempt = 0;
+        loop {
             let mut request = self
                 .client
                 .post(&endpoint)
@@ -283,10 +321,18 @@ impl super::TableCommitter for RestCommitter {
                 request = request.bearer_auth(token);
             }
 
-            let response = request
-                .send()
-                .await
-                .map_err(|e| Error::Catalog(Box::new(io_error(format!("commit failed: {e}")))))?;
+            let response = request.send().await.map_err(|e| {
+                // Never connected, so never asked. Anything later may have
+                // arrived, whatever became of the answer.
+                if e.is_connect() || e.is_builder() {
+                    Error::Catalog(Box::new(io_error(format!("commit failed: {e}"))))
+                } else {
+                    Error::CommitUnknown {
+                        table: ident.to_string(),
+                        detail: e.to_string(),
+                    }
+                }
+            })?;
 
             let status = response.status();
             if status.is_success() {
@@ -306,16 +352,13 @@ impl super::TableCommitter for RestCommitter {
                     "catalog is busy; waiting before re-sending the commit"
                 );
                 tokio::time::sleep(wait).await;
+                attempt += 1;
                 continue;
             }
 
             let detail = error_detail(response).await;
             return Err(classify(status, ident, detail));
         }
-
-        Err(Error::Catalog(Box::new(io_error(format!(
-            "the catalog stayed busy through {MAX_THROTTLE_RETRIES} re-sends"
-        )))))
     }
 }
 
@@ -341,20 +384,29 @@ fn classify(status: StatusCode, ident: &TableIdent, detail: String) -> Error {
             ident.to_string(),
             format!("the catalog refused the commit ({status}): {detail}"),
         ),
+        // The REST specification gives these three to a commit whose state is
+        // unknown: a gateway gave up waiting, or the server failed after
+        // starting.
+        StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::GATEWAY_TIMEOUT => Error::CommitUnknown {
+            table: ident.to_string(),
+            detail: format!("the catalog answered {status}: {detail}"),
+        },
         other => Error::Catalog(Box::new(io_error(format!(
             "commit returned {other}: {detail}"
         )))),
     }
 }
 
-/// Whether a status means "come back later" rather than "no".
+/// Whether a status means "come back later" rather than "no", or "I don't know".
+///
+/// Not 502 or 504: behind those the commit may have been applied, and sending
+/// it again would lose to itself.
 fn is_throttle(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::GATEWAY_TIMEOUT
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
     )
 }
 
@@ -588,7 +640,18 @@ mod tests {
         assert!(is_throttle(StatusCode::SERVICE_UNAVAILABLE));
         assert!(!is_throttle(StatusCode::CONFLICT));
         assert!(!is_throttle(StatusCode::FORBIDDEN));
-        assert!(!is_throttle(StatusCode::INTERNAL_SERVER_ERROR));
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(!is_throttle(status), "{status} may have been applied");
+            let ident = TableIdent::from_strs(["db", "t"]).unwrap();
+            assert!(matches!(
+                classify(status, &ident, String::new()),
+                Error::CommitUnknown { .. }
+            ));
+        }
     }
 
     #[test]

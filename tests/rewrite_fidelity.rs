@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray, StructArray};
 use arrow::datatypes::DataType;
-use bergman::commit::{BranchRetention, FileRef, RewriteFiles, SnapshotProducer};
 use bergman::health::PartitionKey;
 use bergman::obs::OperationContext;
 use bergman::ops::compact;
@@ -136,6 +135,14 @@ async fn every_value_stays_in_its_column_across_a_schema_change() {
                 vec![col(1, "id", Int), col(2, "bb", Str), col(3, "c", Str)],
             ),
             (
+                "rename and reorder",
+                vec![col(1, "id", Int), col(3, "c", Str), col(2, "bb", Str)],
+            ),
+            (
+                "replace every column",
+                vec![col(7, "id", Int), col(8, "b", Str), col(9, "c", Str)],
+            ),
+            (
                 "names exchanged",
                 vec![col(1, "id", Int), col(2, "c", Str), col(3, "b", Str)],
             ),
@@ -162,8 +169,23 @@ async fn every_value_stays_in_its_column_across_a_schema_change() {
     for sort in ["", "sort = [\"id\"]"] {
         for (what, fields) in changes() {
             let fixture = three_files(FormatVersion::V2, Str).await;
+            // Expected from the values written, not from a scan: upstream's
+            // own scan is one of the things that can get this wrong.
+            let expected: Vec<String> = (0..3)
+                .map(|i| {
+                    let row: Vec<String> = fields
+                        .iter()
+                        .map(|f| match f.id {
+                            1 => format!("{}={i}", f.name),
+                            2 => format!("{}=B{i}", f.name),
+                            3 => format!("{}=C{i}", f.name),
+                            _ => format!("{}=NULL", f.name),
+                        })
+                        .collect();
+                    row.join(" ")
+                })
+                .collect();
             fixture.evolve(schema(fields)).await.unwrap();
-            let before = read_by_field_id(&fixture.table()).await.unwrap();
 
             let result = rewrite(&fixture, sort, false).await.unwrap();
             assert!(
@@ -180,7 +202,7 @@ async fn every_value_stays_in_its_column_across_a_schema_change() {
             );
             assert_eq!(
                 read_by_field_id(&fixture.table()).await.unwrap(),
-                before,
+                expected,
                 "{what}"
             );
         }
@@ -283,8 +305,8 @@ async fn a_dropped_nested_field_is_rewritten_and_a_renamed_one_is_refused() {
 
     let renamed = nested(vec![col(4, "x", Str), col(3, "y", Str)]).await;
     let files = common::live_data_files(&renamed.table()).await.unwrap();
-    let error = rewrite(&renamed, "", false).await.unwrap_err().to_string();
-    assert!(error.contains("changed shape"), "{error}");
+    let reason = refused(rewrite(&renamed, "", false).await.unwrap());
+    assert!(reason.contains("other fields"), "{reason}");
     assert_eq!(
         common::live_data_files(&renamed.table()).await.unwrap(),
         files
@@ -292,42 +314,12 @@ async fn a_dropped_nested_field_is_rewritten_and_a_renamed_one_is_refused() {
 }
 
 #[tokio::test]
-async fn the_producer_refuses_to_replace_files_across_a_misread_schema_change() {
-    // A library caller can reach the producer without the planner or the
-    // operation. What it adds is irrelevant; that it replaces files is not.
-    let replace_one = async |fixture: &TestTable| {
-        let table = fixture.table();
-        let old = entries(fixture).await.remove(0);
-        let rewrite = RewriteFiles {
-            removed: vec![FileRef::path(old.file_path())],
-            added: vec![old],
-        };
-        let retention = BranchRetention::load(&table).await.unwrap();
-        SnapshotProducer::new(&table, retention)
-            .rewrite_files(&rewrite)
-            .await
-            .map(|_| ())
-    };
-
-    let dropped = nested(vec![col(4, "y", Str)]).await;
-    replace_one(&dropped).await.expect("accepted");
-
-    let renamed = nested(vec![col(4, "x", Str), col(3, "y", Str)]).await;
-    let error = replace_one(&renamed).await.unwrap_err().to_string();
-    assert!(error.contains("changed shape"), "{error}");
-}
-
-#[tokio::test]
 async fn an_added_nested_field_costs_the_old_files_their_rewrite_and_no_data() {
     let fixture = nested(vec![col(3, "x", Str), col(4, "y", Str), col(5, "z", Str)]).await;
     let files = common::live_data_files(&fixture.table()).await.unwrap();
 
-    // Not a no-op: a table whose every group fails is not one with nothing to do.
-    let result = rewrite(&fixture, "", false).await.unwrap();
-    assert!(
-        matches!(result, OperationResult::Failed { .. }),
-        "{result:?}"
-    );
+    // Not a no-op: a table whose every file is refused still has work to do.
+    refused(rewrite(&fixture, "", false).await.unwrap());
     assert_eq!(
         common::live_data_files(&fixture.table()).await.unwrap(),
         files
@@ -348,8 +340,277 @@ async fn a_promotion_the_reader_does_not_know_is_refused_rather_than_read_as_nul
             .unwrap();
     }
     fixture.evolve(dates(Timestamp)).await.unwrap();
-    let error = rewrite(&fixture, "", false).await.unwrap_err().to_string();
-    assert!(error.contains("changed from date"), "{error}");
+    let reason = refused(rewrite(&fixture, "", false).await.unwrap());
+    assert!(reason.contains("stored as date"), "{reason}");
+}
+
+fn refused(result: OperationResult) -> String {
+    match result {
+        OperationResult::Refused { reason } => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Register a Parquet file another tool wrote, as `add_files` does.
+async fn import(fixture: &TestTable, columns: Vec<(&str, ArrayRef)>) -> String {
+    let columns = columns
+        .into_iter()
+        .map(|(name, a)| {
+            let field = arrow::datatypes::Field::new(name, a.data_type().clone(), true);
+            (field, a)
+        })
+        .collect();
+    import_with_ids(fixture, columns).await
+}
+
+/// The same, with whatever field ids the caller's fields carry.
+async fn import_with_ids(
+    fixture: &TestTable,
+    columns: Vec<(arrow::datatypes::Field, ArrayRef)>,
+) -> String {
+    let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let schema = Arc::new(arrow::datatypes::Schema::new(fields));
+    let batch = arrow::array::RecordBatch::try_new(schema, arrays).unwrap();
+    let path = fixture
+        .dir
+        .path()
+        .join(format!("import-{}.parquet", uuid::Uuid::new_v4()));
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let location = format!("file://{}", path.display());
+    let data = iceberg::spec::DataFileBuilder::default()
+        .content(iceberg::spec::DataContentType::Data)
+        .file_path(location.clone())
+        .file_format(iceberg::spec::DataFileFormat::Parquet)
+        .record_count(batch.num_rows() as u64)
+        .file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+        .partition(iceberg::spec::Struct::empty())
+        .partition_spec_id(0)
+        .build()
+        .unwrap();
+    fixture.append(vec![data]).await.unwrap();
+    location
+}
+
+const NAME_MAPPING: &str = "schema.name-mapping.default";
+
+fn ints(value: i32) -> ArrayRef {
+    Arc::new(Int32Array::from(vec![value]))
+}
+
+#[tokio::test]
+async fn an_imported_file_in_another_column_order_keeps_its_values_through_a_rename() {
+    // The order is the file's own, so no schema the table ever had shows it.
+    let mapping = r#"[{"field-id":1,"names":["id"]},{"field-id":2,"names":["b"]},
+                      {"field-id":3,"names":["c"]}]"#;
+    let fixture = TestTable::with_schema(
+        schema(vec![col(1, "id", Int), col(2, "b", Str), col(3, "c", Str)]),
+        FormatVersion::V2,
+        &[(NAME_MAPPING, mapping)],
+    )
+    .unwrap();
+    for i in 0..3 {
+        import(
+            &fixture,
+            vec![
+                ("id", ints(i)),
+                ("c", strings([format!("C{i}")])),
+                ("b", strings([format!("B{i}")])),
+            ],
+        )
+        .await;
+    }
+    fixture
+        .evolve(schema(vec![
+            col(1, "id", Int),
+            col(2, "bb", Str),
+            col(3, "c", Str),
+        ]))
+        .await
+        .unwrap();
+
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        read_by_field_id(&fixture.table()).await.unwrap(),
+        ["id=0 bb=B0 c=C0", "id=1 bb=B1 c=C1", "id=2 bb=B2 c=C2"]
+    );
+}
+
+#[tokio::test]
+async fn a_file_with_field_ids_in_another_order_keeps_its_values_through_a_rename() {
+    let three = |b| schema(vec![col(1, "id", Int), col(2, b, Str), col(3, "c", Str)]);
+    let fixture = TestTable::with_schema(three("b"), FormatVersion::V2, &[]).unwrap();
+    let ours = iceberg::arrow::schema_to_arrow_schema(&three("b")).unwrap();
+    for _ in 0..2 {
+        import_with_ids(
+            &fixture,
+            vec![
+                (ours.field(0).clone(), ints(0)),
+                (ours.field(2).clone(), strings(["C"])),
+                (ours.field(1).clone(), strings(["B"])),
+            ],
+        )
+        .await;
+    }
+    fixture.evolve(three("bb")).await.unwrap();
+
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        read_by_field_id(&fixture.table()).await.unwrap(),
+        ["id=0 bb=B c=C", "id=0 bb=B c=C"]
+    );
+}
+
+#[tokio::test]
+async fn a_column_the_reader_would_null_is_refused_and_a_readable_one_is_not() {
+    use arrow::array::{BinaryArray, TimestampMicrosecondArray};
+    let cases: [(&str, PrimitiveType, ArrayRef, bool); 5] = [
+        ("string", Str, strings(["x"]), true),
+        ("int to long", Long, ints(7), true),
+        (
+            "binary as string",
+            Str,
+            Arc::new(BinaryArray::from(vec![b"x".as_ref()])),
+            false,
+        ),
+        (
+            "long as int",
+            Int,
+            Arc::new(Int64Array::from(vec![7])),
+            false,
+        ),
+        (
+            "timestamptz as timestamp",
+            Timestamp,
+            Arc::new(TimestampMicrosecondArray::from(vec![7]).with_timezone("UTC")),
+            false,
+        ),
+    ];
+    for (what, declared, stored, readable) in cases {
+        let mapping = r#"[{"field-id":1,"names":["id"]},{"field-id":2,"names":["v"]}]"#;
+        let fixture = TestTable::with_schema(
+            schema(vec![col(1, "id", Int), col(2, "v", declared)]),
+            FormatVersion::V2,
+            &[(NAME_MAPPING, mapping)],
+        )
+        .unwrap();
+        for i in 0..2 {
+            import(&fixture, vec![("id", ints(i)), ("v", stored.clone())]).await;
+        }
+        let files = common::live_data_files(&fixture.table()).await.unwrap();
+        let result = rewrite(&fixture, "", false).await.unwrap();
+        let after = common::live_data_files(&fixture.table()).await.unwrap();
+        if readable {
+            assert_eq!(after.len(), 1, "{what}: {result:?}");
+            let rows = read_by_field_id(&fixture.table()).await.unwrap();
+            assert!(!rows[0].contains("NULL"), "{what}: {rows:?}");
+        } else {
+            let reason = refused(result);
+            assert!(reason.contains("read back as null"), "{what}: {reason}");
+            assert_eq!(after, files, "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_imported_nested_column_is_left_alone_and_the_files_beside_it_are_compacted() {
+    // What PyIceberg's `add_files` leaves: no field ids, and a name mapping
+    // whose nested half `iceberg` 0.11.0 does not apply.
+    let mapping = r#"[{"field-id":1,"names":["id"]},{"field-id":2,"names":["s"],"fields":[
+        {"field-id":3,"names":["x"]},{"field-id":4,"names":["y"]}]}]"#;
+    let fields = vec![
+        col(1, "id", Int),
+        NestedField::optional(
+            2,
+            "s",
+            Type::Struct(StructType::new(vec![col(3, "x", Str), col(4, "y", Str)])),
+        )
+        .into(),
+    ];
+    let fixture = TestTable::with_schema(
+        schema(fields),
+        FormatVersion::V2,
+        &[(NAME_MAPPING, mapping)],
+    )
+    .unwrap();
+    let arrow = iceberg::arrow::schema_to_arrow_schema(fixture.table().metadata().current_schema())
+        .unwrap();
+    let DataType::Struct(with_ids) = arrow.field(1).data_type().clone() else {
+        panic!("a struct")
+    };
+    let without_ids: arrow::datatypes::Fields = with_ids
+        .iter()
+        .map(|f| arrow::datatypes::Field::new(f.name(), f.data_type().clone(), true))
+        .collect();
+    let s = |fields: &arrow::datatypes::Fields| -> ArrayRef {
+        Arc::new(StructArray::new(
+            fields.clone(),
+            vec![strings(["X"]), strings(["Y"])],
+            None,
+        ))
+    };
+
+    let imported = import(&fixture, vec![("id", ints(0)), ("s", s(&without_ids))]).await;
+    let reason = refused(rewrite(&fixture, "", true).await.unwrap());
+    assert!(reason.contains("no field ids"), "{reason}");
+
+    for i in 1..4 {
+        fixture
+            .write_columns(vec![ints(i), s(&with_ids)])
+            .await
+            .unwrap();
+    }
+    let result = rewrite(&fixture, "", false).await.unwrap();
+    let OperationResult::Succeeded { detail, changes } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(changes.data_files_read, Some(3));
+    assert!(detail.contains("no field ids"), "{detail}");
+    let files = common::live_data_files(&fixture.table()).await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.contains(&imported), "{files:?}");
+}
+
+#[tokio::test]
+async fn a_struct_whose_file_orders_its_fields_differently_is_refused() {
+    let with = |children| {
+        schema(vec![
+            col(1, "id", Int),
+            NestedField::optional(2, "s", Type::Struct(StructType::new(children))).into(),
+        ])
+    };
+    let (x, y) = (|| col(3, "x", Str), || col(4, "y", Str));
+    let fixture = TestTable::with_schema(with(vec![x(), y()]), FormatVersion::V2, &[]).unwrap();
+    let theirs = iceberg::arrow::schema_to_arrow_schema(&with(vec![y(), x()])).unwrap();
+    let DataType::Struct(fields) = theirs.field(1).data_type().clone() else {
+        panic!("a struct")
+    };
+    let id = theirs.field(0).clone();
+    for _ in 0..2 {
+        let s: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![strings(["Y"]), strings(["X"])],
+            None,
+        ));
+        import_with_ids(
+            &fixture,
+            vec![(id.clone(), ints(0)), (theirs.field(1).clone(), s)],
+        )
+        .await;
+    }
+    let reason = refused(rewrite(&fixture, "", false).await.unwrap());
+    assert!(reason.contains("other fields"), "{reason}");
 }
 
 async fn entries(fixture: &TestTable) -> Vec<DataFile> {
