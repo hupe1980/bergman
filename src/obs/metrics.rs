@@ -17,11 +17,12 @@ use std::sync::Arc;
 use prometheus_client::encoding::{EncodeLabelSet, text::encode};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 
 use crate::obs::{MaintenanceObserver, OperationContext};
-use crate::plan::{Changes, OperationResult};
+use crate::plan::{Changes, OperationResult, RunReport};
 
 /// The labels an operation metric carries.
 ///
@@ -75,6 +76,8 @@ pub const MAX_NAMESPACE_SERIES: usize = 128;
 /// cannot collide with a real one.
 pub const OVERFLOW_NAMESPACE: &str = "<over-cardinality-cap>";
 
+type NoLabels = [(String, String); 0];
+
 /// Metrics for a maintenance process.
 #[derive(Debug)]
 pub struct Metrics {
@@ -83,6 +86,10 @@ pub struct Metrics {
     files_deleted: Family<WorkLabels, Counter>,
     /// One counter per figure in [`Changes`].
     changes: Vec<(Figure, Family<WorkLabels, Counter>)>,
+    /// Families without labels, so that neither is exposed before a cycle has
+    /// finished: a timestamp of zero would read as a daemon stuck since 1970.
+    unexamined: Family<NoLabels, Gauge>,
+    last_cycle: Family<NoLabels, Gauge>,
     /// The namespaces that have a series of their own, and whether the cap has
     /// already been reported.
     ///
@@ -111,10 +118,11 @@ impl Metrics {
         );
 
         let duration = Family::<OperationLabels, Histogram>::new_with_constructor(|| {
-            // A rewrite runs for seconds to minutes; a metadata-only expiration
-            // for milliseconds. One second to roughly two hours across twelve
-            // buckets covers both without an unreadable number of series.
-            Histogram::new(exponential_buckets(1.0, 2.0, 12))
+            // One second to two hours: a metadata-only expiration to a large
+            // rewrite, in twelve buckets an operator can read.
+            Histogram::new([
+                1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0,
+            ])
         });
         registry.register(
             "bergman_operation_duration_seconds",
@@ -128,6 +136,19 @@ impl Metrics {
             "Files a maintenance deletion was announced for, counted before the \
              first delete so a run that died mid-delete still shows the attempt",
             files_deleted.clone(),
+        );
+
+        let unexamined = Family::<NoLabels, Gauge>::default();
+        registry.register(
+            "bergman_unexamined",
+            "Tables, namespaces and catalogs the last cycle could not read",
+            unexamined.clone(),
+        );
+        let last_cycle = Family::<NoLabels, Gauge>::default();
+        registry.register(
+            "bergman_last_cycle_timestamp_seconds",
+            "When the last cycle finished, in seconds since the epoch",
+            last_cycle.clone(),
         );
 
         let changes = CHANGES
@@ -144,6 +165,8 @@ impl Metrics {
             duration,
             files_deleted,
             changes,
+            unexamined,
+            last_cycle,
             namespaces: std::sync::Mutex::new((std::collections::HashSet::new(), false)),
             registry: Arc::new(std::sync::Mutex::new(registry)),
         }
@@ -180,6 +203,18 @@ impl Metrics {
             );
         }
         OVERFLOW_NAMESPACE.to_string()
+    }
+
+    /// Record what no single operation shows: that a cycle finished, and how
+    /// much it could not read. A table nobody can read runs no operation, so
+    /// without this every other metric stays quiet about it.
+    pub fn cycle_finished(&self, report: &RunReport) {
+        self.unexamined
+            .get_or_create(&[])
+            .set(report.unexamined.len() as i64);
+        self.last_cycle
+            .get_or_create(&[])
+            .set(report.finished_at.timestamp());
     }
 
     /// Render the current values in Prometheus text format.
@@ -340,6 +375,30 @@ mod tests {
             matched_rule: "prod.**",
             reason: "small files",
         }
+    }
+
+    #[test]
+    fn a_finished_cycle_says_when_and_what_it_could_not_read() {
+        let metrics = Metrics::new();
+        let now = chrono::Utc::now();
+        metrics.cycle_finished(&RunReport {
+            started_at: now,
+            finished_at: now,
+            tables: Vec::new(),
+            deferred: Vec::new(),
+            outside_window: None,
+            unexamined: vec![crate::plan::Unexamined::table(
+                &TableRef::new("prod", ["db"], "t"),
+                "403",
+            )],
+        });
+        let text = metrics.encode();
+        assert!(text.contains("bergman_unexamined{} 1\n"), "{text}");
+        let at = format!(
+            "bergman_last_cycle_timestamp_seconds{{}} {}\n",
+            now.timestamp()
+        );
+        assert!(text.contains(&at), "{text}");
     }
 
     #[tokio::test]

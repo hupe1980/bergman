@@ -22,13 +22,16 @@ delete_files = false     # reclaim storage during expiration
 Metadata-only expiration is **on by default**; it writes no data files.
 Deleting the files it orphans is opt-in.
 
-Two things turn it off for a table, each with a note in `bergman plan`:
+Three things turn it off for a table, each with a note in `bergman plan`:
 
 - **`gc.enabled = false`** on the table: another table may read the same files.
 - **A retention property that cannot be parsed**, such as
   `history.expire.max-snapshot-age-ms = 90d`. Falling back to five days would
   expire what the owner meant to keep. A rule that states the setting itself
   decides instead.
+- **A format v1 table with a tag, a second branch or a branch retention.**
+  `iceberg` 0.11.0 drops references when it loads a v1 table, so expiration would
+  not honour them. Upgrading the table to format v2 lifts the refusal.
 
 ## Bergman does not choose the snapshots
 
@@ -52,19 +55,21 @@ If a tag pins an old snapshot or a branch shares an ancestor, fewer go:
 ```
 
 That is a normal outcome. Bergman does not report which ref pins a snapshot; use
-`SHOW REFS` from a query engine.
+`SHOW REFS` from a query engine. A tag or branch past its own maximum age is dropped,
+and the report names it.
 
 ## Reclaiming the files
 
 Upstream's action rewrites metadata only. With `delete_files = true` Bergman:
 
-1. computes the reachable set **before** the commit
-2. commits the expiration
-3. computes the reachable set **again**, from the table as it now is
-4. deletes the difference
+1. commits the expiration, and keeps the table state that commit was based on
+2. reads what the **expired** snapshots needed, from that state
+3. computes the reachable set of the table **as it now is**
+4. deletes what is in the first and not in the second
 
-Step 3 recomputes rather than predicts — the commit decides which snapshots
-went.
+The snapshots are the ones the commit removed, never the ones the plan expected. In
+one run the table is loaded again before every operation, so expiration also sees
+what the compaction before it committed.
 
 ```text
   [ok] expire-snapshots: 58 snapshots expired, 12043 files deleted

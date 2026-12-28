@@ -64,7 +64,7 @@ namespace boundary and `**` crosses it:
 > A nested namespace reads exactly like a table name. If a rule matches less
 > than expected, you probably want `**`.
 
-A dot inside a name is one segment; write `\.` to match it literally:
+A dot inside a name is one segment; write `\.` to match it literally, in a pattern and wherever a command takes a table:
 
 | Pattern | Matches |
 |---|---|
@@ -117,8 +117,8 @@ And one thing that is not a property:
 A rewrite keeps the table's declared clustering — see
 [Compaction](@/docs/compaction.md#the-tables-own-sort-order).
 
-A property that is present but unusable falls through to the default and is
-reported as a warning. **Zero is unusable** for every size and count (a zero
+A property that is present but unusable falls through to the default, and the plan
+carries a note saying so. **Zero is unusable** for every size and count (a zero
 target file size would make every file oversized). An age keeps its zero:
 `history.expire.max-snapshot-age-ms = 0` means no snapshot is too young, and
 `min_to_keep` still bounds what goes.
@@ -262,7 +262,7 @@ Bergman's own defaults, for knobs Iceberg does not define:
 | `compaction.trigger.min_file_age` | 1 hour | How long a partition must be quiet before it is rewritten |
 | `compaction.max_group_bytes` | 8 GiB | Bytes per [file group](@/docs/compaction.md#file-groups) |
 | `compaction.max_input_files` | 10 000 | Files per file group |
-| `compaction.max_sort_memory` | 1 GiB | Executor memory pool; the sort and the anti-join spill when they reach it |
+| `compaction.max_sort_memory` | 1 GiB | Executor memory pool; the sort spills when it reaches it, the keys of equality deletes have to fit |
 | `compaction.sort` | the table's own `sort-order` | Output clustering — see [Compaction](@/docs/compaction.md#the-tables-own-sort-order) |
 | `orphans.older_than` | 7 days | Floor of 24h, [not configurable](@/docs/orphans.md#the-grace-period) |
 | `orphans.min_interval` | 24 hours | Shortest gap between two [scans](@/docs/orphans.md#cadence) of one table |
@@ -280,4 +280,10 @@ CI:
 - run: bergman policy lint --config bergman.toml
 ```
 
-[Schedules](@/docs/configuration.md#schedule) are checked too.
+It makes the same checks `run` makes at startup, [schedules](@/docs/configuration.md#schedule)
+included, and warns about a rule whose pattern names a catalog that is not
+configured: such a rule can never match.
+
+```text
+warning: rule "prdo.**" names no configured catalog, so it matches nothing
+```

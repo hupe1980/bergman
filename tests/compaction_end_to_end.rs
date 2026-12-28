@@ -1255,3 +1255,171 @@ async fn a_table_without_object_storage_gets_the_plain_data_path() {
     let relative = written[0].strip_prefix(&data).unwrap();
     assert!(!relative.contains('/'), "{relative}");
 }
+
+/// A writer that planned a row-level delete before the compaction and commits
+/// after it has to find out that the file its delete names is gone. If it does
+/// not, the delete is committed against a file no longer in the table and the
+/// rows come back.
+#[tokio::test]
+async fn a_concurrent_writer_can_see_which_files_a_compaction_removed() {
+    use iceberg::spec::FormatVersion;
+
+    for format in [FormatVersion::V2, FormatVersion::V3] {
+        let fixture = TestTable::with_format(format).unwrap();
+        for id in 0..3 {
+            let file = fixture.write_data_file(&[(id, "a"), (id + 10, "b")]).await;
+            fixture.append(vec![file.unwrap()]).await.unwrap();
+        }
+        let delete = fixture.write_equality_delete(&[1]).await.unwrap();
+        let delete_path = delete.file_path().to_string();
+        fixture.append_deletes(vec![delete]).await.unwrap();
+
+        let planned_on = fixture.table().metadata().current_snapshot_id().unwrap();
+        let mut expected = live_data_files(&fixture.table()).await.unwrap();
+        expected.push(delete_path);
+        expected.sort();
+
+        // The control: an append removes nothing, and says so.
+        let file = fixture.write_data_file(&[(9, "c")]).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+        let removed = common::removed_since(&fixture.table(), planned_on).await;
+        assert_eq!(removed.unwrap(), Vec::<String>::new());
+
+        let planned_on = fixture.table().metadata().current_snapshot_id().unwrap();
+        expected.extend(live_data_files(&fixture.table()).await.unwrap());
+        expected.sort();
+        expected.dedup();
+        let result = compact_all(&fixture, &compaction_policy(ENABLED)).await;
+        assert!(
+            matches!(result, OperationResult::Succeeded { .. }),
+            "{result:?}"
+        );
+        let removed = common::removed_since(&fixture.table(), planned_on).await;
+        assert_eq!(removed.unwrap(), expected, "{format:?}");
+
+        // History, not content: the next commit leaves manifests that hold
+        // nothing else behind.
+        let before = manifest_paths(&fixture.table()).await.unwrap().len();
+        let file = fixture.write_data_file(&[(20, "d")]).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+        if format == FormatVersion::V2 {
+            // On v3 the fixture appends as another writer, which carries them.
+            let after = manifest_paths(&fixture.table()).await.unwrap().len();
+            assert!(after < before, "{before} manifests became {after}");
+        }
+    }
+}
+
+/// Reads the table until it is told to hang.
+#[derive(Debug)]
+struct HangingLoader(common::FixtureLoader);
+
+#[async_trait::async_trait]
+impl bergman::ops::TableLoader for HangingLoader {
+    async fn reload(&self, _: &iceberg::TableIdent) -> bergman::Result<iceberg::table::Table> {
+        let _ = &self.0;
+        std::future::pending().await
+    }
+}
+
+/// Counts what it is told is about to be deleted.
+#[derive(Debug, Default)]
+struct Deletions(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl bergman::obs::MaintenanceObserver for Deletions {
+    async fn deleting_files(
+        &self,
+        _: OperationContext<'_>,
+        paths: &[String],
+    ) -> bergman::Result<()> {
+        self.0.lock().unwrap().extend_from_slice(paths);
+        Ok(())
+    }
+}
+
+/// The first group is committed when the deadline arrives, and the report says
+/// so: an operator told only of a timeout would not know the table had changed.
+/// Nothing is deleted meanwhile, and the audit trail is not told otherwise.
+#[tokio::test]
+async fn a_deadline_reports_the_groups_that_landed_before_it() {
+    let fixture = TestTable::new().unwrap();
+    for id in 0..4 {
+        let file = fixture.write_data_file(&[(id, "a")]).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+    }
+    let policy = compaction_policy(&format!("{ENABLED}\n    max_input_files = 2\n"));
+    let table = fixture.table();
+    let table_ref = TableRef::new("prod", ["db"], "events");
+    let ctx = OperationContext {
+        run_id: "test",
+        table: &table_ref,
+        kind: OperationKind::Compact,
+        matched_rule: "prod.db.events",
+        reason: "test",
+    };
+    let (loader, hanging) = (fixture.loader(), HangingLoader(fixture.loader()));
+    let observer = Deletions::default();
+    let mut env = common::op_env(
+        &table,
+        &fixture.ident,
+        &loader,
+        fixture.committer.as_ref(),
+        ctx,
+    );
+    env.loader = &hanging;
+    env.observer = &observer;
+    env.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+
+    let commits = fixture.committer.commit_count();
+    let result = compact::run(&env, &policy, &[PartitionKey::unpartitioned(0)])
+        .await
+        .unwrap();
+    assert_eq!(fixture.committer.commit_count(), commits + 1);
+    match result {
+        OperationResult::Succeeded { detail, changes } => {
+            assert!(detail.contains("operation_timeout"), "{detail}");
+            assert_eq!(changes.data_files_read, Some(2));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(observer.0.lock().unwrap().is_empty());
+}
+
+/// What an upsert sink leaves: every commit deletes the keys it is about to
+/// write again, so each data file has a set of deletes of its own.
+#[tokio::test]
+async fn a_stream_of_upserts_compacts_to_the_last_value_of_each_key() {
+    for format in [
+        iceberg::spec::FormatVersion::V2,
+        iceberg::spec::FormatVersion::V3,
+    ] {
+        let fixture = TestTable::with_format(format).unwrap();
+        for (round, value) in ["a", "b", "c", "d"].iter().enumerate() {
+            let keys = [0, round as i32 + 1];
+            let delete = fixture.write_equality_delete(&keys).await.unwrap();
+            fixture.append_deletes(vec![delete]).await.unwrap();
+            let rows = keys.map(|key| (key, *value));
+            let file = fixture.write_data_file(&rows).await.unwrap();
+            fixture.append(vec![file]).await.unwrap();
+        }
+        let result = compact_all(&fixture, &compaction_policy(SORTED)).await;
+        assert!(
+            matches!(result, OperationResult::Succeeded { .. }),
+            "{result:?}"
+        );
+        let rows = read_all(&fixture.table()).await.unwrap();
+        let expected = [(0, "d"), (1, "a"), (2, "b"), (3, "c"), (4, "d")];
+        assert_eq!(
+            rows,
+            expected.map(|(k, v)| (k, v.to_string())),
+            "{format:?}"
+        );
+        assert!(
+            live_delete_files(&fixture.table())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

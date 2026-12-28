@@ -1,52 +1,41 @@
 name: Release
 
-# Binaries, a container image and a crates.io publish, all from a tag.
+# A tag publishes binaries, a container image, the crate, a GitHub release and
+# the Homebrew formula. Started by hand it is a rehearsal and publishes nothing.
 #
-# Three ways to get Bergman, and between them they cover everyone: a static
-# musl binary for a Linux host, the container image for anything that runs
-# containers, and `cargo install bergman` for a developer on any platform. That
-# is why the binary matrix is Linux-only.
+# Jobs run in order of increasing irreversibility. A crates.io version cannot be
+# taken back, so it goes after everything that can still fail; the GitHub release
+# announces what has shipped, so it goes after that.
 #
-# Nothing here is cross-compiled or emulated. Each binary is built on a runner
-# of its own architecture, and the image is assembled from those binaries rather
-# than compiled again.
-#
-# **The job order is by increasing irreversibility**, and it is strictly serial:
-#
-#     verify -> binaries -> image -> crates.io -> GitHub release
-#
-# A GHCR tag can be deleted and a GitHub release can be deleted. **A crates.io
-# version cannot** — the number is burned even after a yank — so it goes as late
-# as possible, after everything that can still fail has not. The GitHub release
-# is last because it is the announcement: it must not appear for a version whose
-# image or crate never shipped.
-#
-# `verify` exists because `ci.yml` runs on branches and pull requests, not tags.
-# Without it a tag pointing anywhere — an unmerged commit, a force-pushed ref —
-# would publish untested code to a registry that never forgets.
+# `verify` tests the tagged commit, because `ci.yml` does not run on tags.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+# Jobs that write ask for it themselves.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Runs against the tagged commit, which nothing else does. Not the full CI
-  # matrix — that gates the merge — but the checks whose failure must stop a
-  # release: the suite, the lints, and that the crate Cargo would collect is
-  # complete and builds from the collected copy.
+  # What must stop a release if it fails, run on the tagged commit.
   verify:
     name: Verify the tag
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # The tag names the image and the binaries, `Cargo.toml` the crate. Apart,
+      # they would publish one release under two version numbers.
+      - name: The tag is the crate's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          crate="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ "v$crate" = "$GITHUB_REF_NAME" ] || {
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $crate"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -55,8 +44,6 @@ jobs:
       - run: cargo clippy --all-features --all-targets -- -D warnings
       - run: cargo test --all-features --locked
       # `cargo publish` verifies too, but only once it is already uploading.
-      # This catches a crate missing a licence or a README before anything
-      # irreversible happens.
       - run: cargo package --locked --all-features
 
   binaries:
@@ -66,10 +53,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each on a runner of its own architecture, so nothing is
-        # cross-compiled or emulated. Linux is `musl`, statically linked, so one
+        # Each on a runner of its own architecture. Linux is static musl, so one
         # artifact runs on any distribution; macOS arm64 exists for Homebrew.
-        # No Windows binary (`cargo install bergman` covers it).
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
@@ -81,20 +66,15 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
-      # The musl C runtime and linker driver. The tree carries C dependencies —
-      # aws-lc, ring, zstd, lzma, blake3 — compiled here rather than fetched, so
-      # a musl target needs a musl toolchain even on a runner of the same
-      # architecture. `cmake` and `pkg-config` are what aws-lc-sys reaches for;
-      # they are preinstalled on the x86_64 runner images and named here anyway,
-      # because the arm64 ones are slimmer.
+      # aws-lc, ring, zstd, lzma and blake3 compile C. The arm64 images lack `cmake`
+      # and `pkg-config`.
       - name: Install musl toolchain
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools musl-dev cmake pkg-config
 
-      # `--locked` so a release is built from exactly the dependency versions CI
-      # tested, not whatever resolved today.
+      # The dependency versions CI tested.
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} --all-features
 
@@ -106,8 +86,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/bergman" "$name/"
           cp README.md LICENSE-APACHE LICENSE-MIT bergman.example.toml "$name/"
           tar czf "$name.tar.gz" "$name"
-          # A checksum beside each archive. macOS has `shasum`, not `sha256sum`;
-          # both print the same `<hash>  <file>` line.
+          # macOS has no `sha256sum`; `shasum` prints the same line.
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v4
@@ -120,21 +99,18 @@ jobs:
   image:
     name: Container image
     runs-on: ubuntu-latest
-    # The binaries this image ships are the ones the job above already built,
-    # rather than a third and fourth compile of the same source. That is worth
-    # the serialisation: building arm64 from source here meant compiling the
-    # whole dependency tree under QEMU.
+    # Ships the binaries the job above built.
     needs: [binaries]
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v5
 
-      # No `setup-qemu-action`: the Dockerfile only copies files, so buildx
-      # produces both platforms without executing anything for either.
+      # No `setup-qemu-action`: the Dockerfile only copies files.
       - uses: docker/setup-buildx-action@v3
 
-      # Only the binary tarballs. An unfiltered download takes *every* artifact
-      # the run has produced, which couples this job to artifacts it never asked
-      # for — including the build record `build-push-action` uploads for itself.
+      # Filtered: the run also holds a `.dockerbuild` record.
       - uses: actions/download-artifact@v4
         with:
           pattern: bergman-*
@@ -167,9 +143,8 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            # `is_default_branch` is never true here — this workflow only runs
-            # on tags — so `latest` has to key off the tag itself. Excluded for
-            # a pre-release (`v1.0.0-rc.1`), which must not become `latest`.
+            # Keyed off the tag, because this workflow runs on tags only. A pre-release
+            # must not become `latest`.
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - uses: docker/build-push-action@v6
@@ -186,10 +161,7 @@ jobs:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     needs: [image]
-    # The irreversible step. `workflow_dispatch` is a rehearsal — it builds and
-    # verifies everything and publishes nothing — so it is excluded here as well
-    # as from the image push. Testing the release path must never be able to
-    # burn a version number.
+    # Irreversible, so a rehearsal never gets here.
     if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
     # crates.io trusts this workflow file in this environment, so no token is
     # stored: renaming either breaks publishing.
@@ -211,15 +183,13 @@ jobs:
   release:
     name: GitHub release
     runs-on: ubuntu-latest
-    # Last, and after the publish rather than beside it: this is the
-    # announcement, and it must not exist for a version whose image or crate
-    # never shipped.
+    # Last: it must not exist for a version that never shipped.
     needs: [publish]
+    permissions:
+      contents: write
     if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
     steps:
-      # Only the binary tarballs — the same filter as the image job. An
-      # unfiltered download would also fetch the `.dockerbuild` build record, and
-      # fail the release if that one did.
+      # Filtered, as in the image job.
       - uses: actions/download-artifact@v4
         with:
           pattern: bergman-*

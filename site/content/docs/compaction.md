@@ -75,8 +75,8 @@ why: partition day=2026-08-20: 1204 of 5230 rows deleted (23% ≥ 10%) across 12
 
 ### Settle time
 
-`min_file_age` (default one hour) leaves a partition alone until its newest file
-is that old, so a rewrite does not lose its commit race to the next micro-batch
+`min_file_age` (default one hour) leaves a partition alone until its newest data or
+delete file is that old, so a rewrite does not lose its commit race to the next micro-batch
 of a streaming writer.
 
 ```toml
@@ -208,9 +208,9 @@ a metadata-only commit (Java's `remove-dangling-deletes`). Removing one that is
 | Derivation | What it says |
 |---|---|
 | The scan | No live data file is associated with it |
-| Its sequence number | It is below every live data file's number in its partition, so it cannot apply to one |
+| The metadata | Its sequence number is below every live data file's in its partition, or it is a position delete for one named file that is gone |
 
-A delete file with no sequence number is kept. An equality delete under an
+A delete file with no sequence number and no named file is kept. An equality delete under an
 unpartitioned spec is global and is measured against the whole table's lowest
 sequence number. Nothing runs when the manifest list has no delete manifest.
 
@@ -225,7 +225,7 @@ sequence number. Nothing runs when the manifest list has no delete manifest.
 |---|---|---|
 | Scan | upstream `ArrowReader` | Vectorized and Iceberg-correct |
 | **Positional** deletes | upstream `ArrowReader` | A Parquet row selection: deleted rows are never decoded |
-| **Equality** deletes | DataFusion hash anti-join | Upstream evaluates one predicate term per delete row against every batch — `data rows × delete rows`; a hash join is their sum, and spills |
+| **Equality** deletes | DataFusion hash anti-join | Upstream evaluates one predicate term per delete row against every batch — `data rows × delete rows`; a hash join is their sum |
 | Sort | DataFusion | Spills |
 | Write | upstream `RollingFileWriter` | Real `DataFile`s with full column metrics |
 
@@ -235,25 +235,23 @@ sequence number. Nothing runs when the manifest list has no delete manifest.
   scan, so a file is never anti-joined against a delete that does not apply to it.
 - **Delete files keyed on different columns** each get their own anti-join; a
   row survives when it matches none.
+- **The data is read once**, however many delete files apply, and streams past the
+  deletes, which are reduced to one row per distinct key first.
 
 ```toml
 [rules.compaction]
 max_sort_memory = 2147483648   # 2 GiB; defaults to 1 GiB
 ```
 
-`max_sort_memory` is the executor's memory pool; the sort and the join's build
-side spill to disk when they reach it. The plan runs at
+`max_sort_memory` is the executor's memory pool. The sort spills to disk when it
+reaches it. The delete keys a join holds cannot spill: a group whose keys do not fit
+fails with an error that says so, and the rest of the table goes on. The plan runs at
 `limits.compaction_parallelism` threads (default: the machine's available
 parallelism). The pool is shared across those threads, so widening the plan
 spills sooner rather than using more memory.
 
-DataFusion is behind the default-on `compaction` feature and resolves to the
-same `arrow` 58 that `iceberg` 0.11 pins. A build without it has no compaction:
-
-```bash
-cargo add bergman --no-default-features --features catalog-rest,storage-s3
-# -> expire, manifests, orphans. No DataFusion.
-```
+DataFusion comes with the default-on `compaction` feature; a build
+[without it](@/docs/library.md#what-each-feature-costs-you) has no compaction.
 
 ## The row count must land in a known interval
 
@@ -274,37 +272,21 @@ The output must land between two bounds taken from metadata:
 
 With no delete applying, the two coincide and the check is an equality.
 
-## Sequence numbers
-
-A data file carried through a rewritten manifest keeps **its own** sequence
-number, so later delete files still apply to it. Newly written files take the
-new snapshot's number, which is what retires the deletes applied to their
-contents.
-
 ## What is refused
 
-Every refusal names its reason:
+[Status](@/docs/status.md#limits) lists every refusal and its reason.
 
-- **A partition written under a superseded partition spec**, and **a group
-  spanning two specs**. Output is written under the current spec, so the commit
-  would mis-file every row. The plan notes such a partition only when it would
-  otherwise have been rewritten. Moving data to the current spec is a migration,
-  [not maintenance](@/docs/status.md).
-- **Anything but Parquet**, read or written. A table whose
-  `write.format.default` is not Parquet is refused, and so is any group holding
-  a non-Parquet data or delete file, checked from the manifests.
-- **An encrypted table** (`encryption.key-id`). Its manifests and manifest lists
-  are encrypted and Bergman does not decrypt them. Snapshot expiration still
-  runs, because it needs no manifest.
-- **A data file whose columns would be read back wrongly** — see
-  [Schema changes](#schema-changes).
-- **A v3 data file without its rows' lineage** — see [below](#format-v3).
-- **A rewrite whose row count is wrong**, as above.
+- **A whole table** — encrypted, or not Parquet — is a **note** on the plan.
+- **A partition under a superseded partition spec** is noted when it would
+  otherwise have been rewritten.
+- **A file group** — an equality delete on a nested or dropped column, a file in
+  another format, a wrong row count — is left as it is, and the rest of the table
+  is compacted.
+- **A single file** whose [columns would be misread](#schema-changes) is left out
+  of its group.
 
-Group-level refusals leave the rest of the table compacted, and a table where no
-group could be rewritten reports `refused`, `conflicted` or `failed` rather than
-a no-op. The refusals that apply to a whole table — encrypted, non-Parquet —
-appear as a **note** on the plan.
+A table where no group could be rewritten reports `refused`, `conflicted` or
+`failed` rather than a no-op.
 
 ## Schema changes {#schema-changes}
 
@@ -421,7 +403,7 @@ Rewritten files honour the table's own settings:
 |---|---|
 | `write.parquet.compression-codec` | zstd (Iceberg's default), snappy, gzip, lz4, brotli, uncompressed |
 | `write.parquet.compression-level` | Codec level, where the codec has one |
-| `write.parquet.row-group-size-bytes` | Row-group size |
+| `write.parquet.row-group-size-bytes` | Row-group size (default 128 MiB) |
 | `write.parquet.page-size-bytes` | Data page size |
 | `write.parquet.page-row-limit` | Rows per data page |
 | `write.parquet.dict-size-bytes` | Dictionary page size |

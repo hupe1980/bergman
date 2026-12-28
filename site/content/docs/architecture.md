@@ -40,22 +40,14 @@ then executes it, so a dry run is a real preview. Planning is a pure function of
 ## Health is metadata only
 
 The analyzer reads the current snapshot's manifest list and manifests; no data
-file or Parquet footer is opened. Entries marked `DELETED` are **skipped** by
-health analysis and **included** by the reachability walk, because a retained
-older snapshot still reads those files.
+file or Parquet footer is opened. Entries marked `DELETED` record what a snapshot removed:
+health analysis and the reachability walk both skip them. A retained older snapshot
+that still reads such a file lists it as live in a manifest of its own.
 
 ## Commits {#commits}
 
 Commits use the catalog's compare-and-swap. When one loses, Bergman **reloads the
-table and rebuilds** rather than re-submitting:
-
-```rust
-Err(err) if is_conflict(&err) => {
-    current = catalog.load_table(&ident).await?;   // reload, then recompute
-}
-```
-
-Re-submitting a plan against a table that has moved is how rows deleted by a
+table and rebuilds**. Re-submitting a plan against a table that has moved is how rows deleted by a
 concurrent commit come back. Attempts are capped at three, with short, jittered
 exponential backoff so replicas losing the same race do not retry in lockstep. A
 lost table is reported as `conflicted`, not `failed`, and does not set the exit
@@ -84,7 +76,9 @@ compact → rewrite-manifests → expire-snapshots → remove-orphans
 ```
 
 Compacting first lets expiration reclaim the files compaction superseded;
-expiring before the orphan scan shrinks the reachable set legitimately.
+expiring before the orphan scan shrinks the reachable set legitimately. The table is
+loaded again before each operation, so each one works on what the one before it
+committed.
 
 ## Concurrency
 
@@ -130,15 +124,16 @@ file. Bergman builds the commit itself instead of forking upstream:
 
 - **Everything a commit is made of** comes from upstream's public writers —
   `ManifestWriterBuilder`, `ManifestListWriter`, `Snapshot::builder`,
-  `TableUpdate`, `TableRequirement`. A fork would do it too, but Cargo rejects
-  git dependencies on crates.io.
+  `TableUpdate`, `TableRequirement`.
 - **Only delivery** is Bergman's: a `POST` of `{identifier, requirements,
   updates}` to the table endpoint, with the routing prefix discovered from
   `/v1/config`. The bytes are those `iceberg-catalog-rest` would send.
 
-Operations commit through a `TableCommitter` trait, not the transport.
+Snapshot expiration goes the same way: upstream's action computes the commit, and
+Bergman delivers it. Operations commit through a `TableCommitter` trait, not the
+transport.
 
-Five invariants govern a produced snapshot; each corrupts data silently when
+Six invariants govern a produced snapshot; each corrupts data silently when
 broken:
 
 1. **Every live file not being removed is carried forward.** Everything the
@@ -151,12 +146,16 @@ broken:
    An entry's partition tuple is meaningless against any other spec.
 4. **A branch's retention survives a commit that moves it.** REST's
    `set-snapshot-ref` replaces the whole reference; upstream exposes no accessor
-   for retention, so Bergman reads it from the table's metadata JSON.
+   for retention, so Bergman reads it from the table's metadata.
 5. **A v3 rewrite keeps every row's lineage.** `_row_id` and
    `_last_updated_sequence_number` are written as physical columns, and the
    snapshot claims exactly the row range its manifest list assigned from the
    table's `next-row-id`. An added v3 data file without the lineage columns is
    refused by name. See [Compaction](@/docs/compaction.md#format-v3).
+6. **A removed file leaves a record.** Its manifest carries it as `DELETED` in the
+   snapshot that removed it. Java writers look for exactly that record to notice that a
+   file they are about to delete rows from is gone; without it their delete would
+   commit against a file nobody reads, and the rows would come back.
 
 The snapshot producer also refuses encrypted tables and tables whose manifests
 or equality deletes `iceberg` 0.11.0 [misreads](@/docs/status.md#limits). Bergman maintains only `main`: a table whose current snapshot is not `main`'s head is refused.
@@ -176,20 +175,14 @@ Layers that exist because upstream has no equivalent:
   `ObjectStore` trait over OpenDAL, configured from the catalog's Iceberg-named
   properties and testable against an in-memory store.
 - **Deletion after expiration.** Upstream's `ExpireSnapshotsAction` leaves
-  physical cleanup to the caller; Bergman deletes the difference between the
-  reachable sets before and after the commit.
+  physical cleanup to the caller; Bergman deletes what the expired snapshots needed
+  and the table no longer does.
 - **Commit delivery**, as above, including the OAuth2 client-credentials
   exchange, from the same auth properties the read path uses.
 - **Token renewal for the read path.** `iceberg-catalog-rest` 0.11.0 exchanges
-  its OAuth2 credential once (read 2026-11-08: `TODO: Support automatic token
-  refreshing`). Bergman injects an `AuthManager` so the catalog client — table
-  loads, discovery, snapshot expiration's commit — takes every request's token
-  from the commit client's token source, which renews on demand a minute before
-  expiry.
-
-`RestCatalogBuilder` has no setter for extra headers, so requests made through
-upstream's catalog client do not carry Bergman's run id (see
-[Rustberg](@/docs/rustberg.md#joined-audit-trails)).
+  its OAuth2 credential once, so Bergman injects an `AuthManager` that takes every
+  request's token from the commit client's source, which
+  [renews on demand](@/docs/library.md#long-lived).
 
 ## Errors carry a disposition
 
@@ -202,7 +195,8 @@ upstream's catalog client do not carry Bergman's run id (see
 Refusals are `Terminal` and carry a reason.
 
 A commit whose answer was lost — a 500, 502 or 504, or a connection that broke
-after the request went out — may have been applied. Bergman reloads the table and
+after the request went out — may have been applied. So may one answered with a
+conflict after a retry. Bergman reloads the table and
 looks for the snapshot it offered: found, the operation succeeded; not found, it
 failed with `Error::CommitUnknown`. It is never sent again blindly, and the files
 it wrote are left for the orphan scanner.

@@ -99,7 +99,7 @@ prod.analytics.events
      why: oldest snapshot is 34d old (> 7d), 61 snapshots retained (keeping at least 3)
      removes up to 58 snapshots
 
-1 tables, 2 operations, 1.83 GiB to read
+1 table, 2 operations, 1.83 GiB to read
 ```
 
 Each operation names the measurement that triggered it and the threshold it
@@ -124,11 +124,11 @@ bergman run --audit-log /var/log/bergman.jsonl
 
 ```text
 prod.analytics.events
-  [ok] compact: 412 files (1.83 GiB) rewritten into 5 (1.79 GiB) across 1 groups
-       in 1 partitions
+  [ok] compact: 412 files (1.83 GiB) rewritten into 5 (1.79 GiB) across 1 group
+       in 1 partition
   [ok] expire-snapshots: 58 snapshots expired
 
-1 tables, 2 operations succeeded in 47s
+1 table, 2 operations succeeded in 47s
 ```
 
 `run` builds the plan through the same code as `plan`, then executes it. Both

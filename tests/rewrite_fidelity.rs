@@ -784,3 +784,92 @@ async fn the_reported_figures_are_those_of_the_committed_files() {
     assert_eq!(changes.snapshots_expired, None);
     assert_eq!(changes.bytes_deleted, None);
 }
+
+/// A delete names its column by field id. `s.id` and `id` share a name and
+/// nothing else, so a delete on the one says nothing about rows with that `id`.
+/// Nor can one on a column that was dropped be matched, or left out.
+#[tokio::test]
+async fn an_equality_delete_on_a_nested_column_is_not_applied_to_its_namesake() {
+    let nested = Type::Struct(StructType::new(vec![col(3, "id", Int)]));
+    let columns = schema(vec![
+        col(1, "id", Int),
+        NestedField::optional(2, "s", nested).into(),
+    ]);
+    let cases = [(1, None), (3, Some("nested")), (7, Some("no longer has"))];
+    for (field_id, refused) in cases {
+        let fixture = TestTable::with_schema(columns.clone(), FormatVersion::V2, &[]).unwrap();
+        for i in 0..3 {
+            let arrow = iceberg::arrow::schema_to_arrow_schema(&columns).unwrap();
+            let DataType::Struct(fields) = arrow.field(1).data_type() else {
+                panic!("a struct")
+            };
+            let inner: ArrayRef = Arc::new(Int32Array::from(vec![i + 10]));
+            let s = StructArray::new(fields.clone(), vec![inner], None);
+            let id: ArrayRef = Arc::new(Int32Array::from(vec![i]));
+            fixture.write_columns(vec![id, Arc::new(s)]).await.unwrap();
+        }
+        // A delete file of one column, taken from a table that has one.
+        let flat = TestTable::new().unwrap();
+        let delete = flat.write_equality_delete(&[1]).await.unwrap();
+        let delete = iceberg::spec::DataFileBuilder::default()
+            .content(delete.content_type())
+            .file_path(delete.file_path().to_string())
+            .file_format(delete.file_format())
+            .record_count(delete.record_count())
+            .file_size_in_bytes(delete.file_size_in_bytes())
+            .partition(delete.partition().clone())
+            .partition_spec_id(0)
+            .equality_ids(Some(vec![field_id]))
+            .build()
+            .unwrap();
+        fixture.append_deletes(vec![delete]).await.unwrap();
+
+        let result = rewrite(&fixture, "", false).await.unwrap();
+        let left = fixture.table();
+        if let Some(why) = refused {
+            assert!(
+                matches!(&result, OperationResult::Refused { reason } if reason.contains(why)),
+                "{result:?}"
+            );
+            assert_eq!(common::live_data_files(&left).await.unwrap().len(), 3);
+        } else {
+            assert!(
+                matches!(result, OperationResult::Succeeded { .. }),
+                "{result:?}"
+            );
+            assert_eq!(read_by_field_id(&left).await.unwrap().len(), 2);
+        }
+    }
+}
+
+/// The deletes have to fit in memory and the data does not: a group holds as
+/// much data as `max_group_bytes` allows, and a few deletes.
+#[tokio::test]
+async fn applying_an_equality_delete_does_not_hold_the_data_in_memory() {
+    const ROWS: i32 = 400_000;
+    let columns = schema(vec![col(1, "id", Int), col(2, "name", Str)]);
+    let fixture = TestTable::with_schema(columns, FormatVersion::V2, &[]).unwrap();
+    for n in 0..2 {
+        let ids = n * ROWS..(n + 1) * ROWS;
+        fixture
+            .write_columns(vec![
+                Arc::new(Int32Array::from_iter_values(ids.clone())),
+                strings(ids.map(|id| format!("a value of some length for {id}"))),
+            ])
+            .await
+            .unwrap();
+    }
+    let delete = fixture.write_equality_delete(&[1, 2, 3]).await.unwrap();
+    fixture.append_deletes(vec![delete]).await.unwrap();
+
+    let result = rewrite(&fixture, "max_sort_memory = 16777216", false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    let entries = entries(&fixture).await;
+    let rows: u64 = entries.iter().map(|file| file.record_count()).sum();
+    assert_eq!(rows, 2 * ROWS as u64 - 3);
+}

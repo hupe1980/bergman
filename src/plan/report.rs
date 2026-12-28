@@ -22,11 +22,14 @@ pub struct RunReport {
     pub finished_at: DateTime<Utc>,
     /// One entry per table with work.
     pub tables: Vec<TableOutcome>,
-    /// Tables deferred because the run's byte budget was exhausted.
+    /// Tables with work this run did not do, or not all of: the byte budget was
+    /// spent, or [`Self::outside_window`] says no work was allowed at all.
     ///
-    /// Never silently dropped: a budget that truncated invisibly would make a
-    /// partial run look like a complete one.
+    /// Never silently dropped, or a partial run would look like a complete one.
     pub deferred: Vec<TableRef>,
+    /// The maintenance window, when it was shut and nothing ran for that reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_window: Option<String>,
     /// What could not be examined, and why. Carried from the plan: these need
     /// attention as much as an operation that failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,6 +224,14 @@ impl RunReport {
         !self.unexamined.is_empty() || self.operation_results().any(|r| r.needs_attention())
     }
 
+    /// What held back the tables in [`Self::deferred`], in words.
+    pub fn deferred_by(&self) -> String {
+        match &self.outside_window {
+            Some(window) => format!("outside the maintenance window {window}"),
+            None => "byte budget".into(),
+        }
+    }
+
     fn operation_results(&self) -> impl Iterator<Item = &OperationResult> {
         self.tables
             .iter()
@@ -241,8 +252,9 @@ impl fmt::Display for RunReport {
             .count();
         write!(
             f,
-            "{acted_on} tables, {} operations succeeded",
-            self.succeeded_count()
+            "{}, {} succeeded",
+            crate::util::plural(acted_on, "table"),
+            crate::util::plural(self.succeeded_count(), "operation")
         )?;
         if self.conflicted_count() > 0 {
             write!(f, ", {} conflicted", self.conflicted_count())?;
@@ -254,7 +266,12 @@ impl fmt::Display for RunReport {
             write!(f, ", {} could not be examined", self.unexamined.len())?;
         }
         if !self.deferred.is_empty() {
-            write!(f, ", {} deferred (budget)", self.deferred.len())?;
+            write!(
+                f,
+                ", {} deferred ({})",
+                self.deferred.len(),
+                self.deferred_by()
+            )?;
         }
         write!(f, " in {}s", self.duration().num_seconds())?;
 
@@ -297,6 +314,7 @@ mod tests {
                     .collect(),
             }],
             deferred: Vec::new(),
+            outside_window: None,
             unexamined: Vec::new(),
         }
     }
@@ -367,8 +385,18 @@ mod tests {
         r.deferred.push(TableRef::new("prod", ["db"], "other"));
 
         let rendered = r.to_string();
-        assert!(rendered.contains("1 operations succeeded"), "{rendered}");
+        assert!(
+            rendered.starts_with("1 table, 1 operation succeeded"),
+            "{rendered}"
+        );
         assert!(rendered.contains("1 conflicted"), "{rendered}");
-        assert!(rendered.contains("1 deferred (budget)"), "{rendered}");
+        assert!(rendered.contains("1 deferred (byte budget)"), "{rendered}");
+
+        r.outside_window = Some("22:00-06:00 UTC".into());
+        let rendered = r.to_string();
+        assert!(
+            rendered.contains("1 deferred (outside the maintenance window 22:00-06:00 UTC)"),
+            "{rendered}"
+        );
     }
 }

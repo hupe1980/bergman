@@ -11,50 +11,33 @@
 use std::collections::{HashMap, HashSet};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
-use iceberg::spec::ManifestList;
+use iceberg::spec::{ManifestFile, ManifestList};
 use iceberg::table::Table;
 
 use crate::error::{Error, Result};
 
-/// Every file a table's retained metadata refers to.
+/// Every file a table's retained metadata refers to: data and delete files,
+/// manifests, manifest lists, statistics, and each `metadata.json` the log names.
 #[derive(Debug, Default, Clone)]
 pub struct ReachableSet {
-    /// Data and delete files, each with the size its manifest entry records.
-    pub data_files: HashMap<String, u64>,
-    /// Manifests and manifest lists. A manifest list's size is recorded
-    /// nowhere, so it has none.
-    pub metadata_files: HashMap<String, Option<u64>>,
-    /// Statistics and partition-statistics files (Puffin), with their recorded
-    /// sizes.
-    pub statistics_files: HashMap<String, u64>,
-    /// Previous and current `metadata.json` files.
-    pub metadata_json: HashSet<String>,
-    /// How the metadata spells a path that normalizing changed. The sets above
-    /// are for comparing; a file has to be deleted by the name it was given.
-    spelled: HashMap<String, String>,
+    /// Normalized, because the set is only ever compared against.
+    paths: HashSet<String>,
 }
 
 impl ReachableSet {
-    /// How many files are reachable in total.
+    /// How many files are reachable.
     pub fn len(&self) -> usize {
-        self.data_files.len()
-            + self.metadata_files.len()
-            + self.statistics_files.len()
-            + self.metadata_json.len()
+        self.paths.len()
     }
 
     /// Whether nothing is reachable.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.paths.is_empty()
     }
 
     /// Whether a path is reachable, comparing normalized forms.
     pub fn contains(&self, path: &str) -> bool {
-        let normalized = normalize(path);
-        self.data_files.contains_key(&normalized)
-            || self.metadata_files.contains_key(&normalized)
-            || self.statistics_files.contains_key(&normalized)
-            || self.metadata_json.contains(&normalized)
+        self.paths.contains(&normalize(path))
     }
 
     /// The object keys of files recorded outside `location`'s bucket: the same
@@ -62,33 +45,16 @@ impl ReachableSet {
     pub fn keys_outside(&self, location: &str) -> HashSet<String> {
         let location = normalize(location);
         let bucket = authority(&location);
-        self.data_files
-            .keys()
-            .chain(self.metadata_files.keys())
-            .chain(self.statistics_files.keys())
-            .chain(&self.metadata_json)
+        self.paths
+            .iter()
             .filter(|path| authority(path) != bucket)
             .map(|path| object_key(path).to_string())
             .collect()
     }
 
-    /// A path of this set as the table's metadata records it.
-    pub fn as_recorded<'a>(&'a self, normalized: &'a str) -> &'a str {
-        self.spelled.get(normalized).map_or(normalized, |s| s)
-    }
-
-    fn insert_metadata(&mut self, path: &str, size: Option<u64>) {
-        let normalized = self.remember(path);
-        self.metadata_files.insert(normalized, size);
-    }
-
-    /// Normalize a path, keeping the original where the two differ.
-    fn remember(&mut self, path: &str) -> String {
-        let normalized = normalize(path);
-        if normalized != path {
-            self.spelled.insert(normalized.clone(), path.to_string());
-        }
-        normalized
+    /// Add a file.
+    pub fn insert(&mut self, path: &str) {
+        self.paths.insert(normalize(path));
     }
 }
 
@@ -167,36 +133,25 @@ fn collapse_slashes(path: &str) -> String {
 ///
 /// Walks **all** retained snapshots, not only the current one: a snapshot kept
 /// for time travel needs its data files as much as the current one does.
+///
+/// In two flat phases rather than a walk per snapshot, so that `concurrency` is
+/// the number of requests outstanding and not a factor of it.
 pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> {
     let metadata = table.metadata();
     let mut reachable = ReachableSet::default();
-    let concurrency = concurrency.max(1);
 
-    // Statistics and partition statistics, which expiration must also clean up
-    // and the orphan scanner must never delete.
-    for stats in metadata.statistics_iter() {
-        let path = reachable.remember(&stats.statistics_path);
-        reachable
-            .statistics_files
-            .insert(path, recorded(stats.file_size_in_bytes));
-    }
-    for stats in metadata.partition_statistics_iter() {
-        let path = reachable.remember(&stats.statistics_path);
-        reachable
-            .statistics_files
-            .insert(path, recorded(stats.file_size_in_bytes));
+    for (path, _) in statistics(table) {
+        reachable.insert(path);
     }
 
     // Every `metadata.json` the log still names, plus the current one. These
     // are ordinary objects under the table location and would otherwise look
     // exactly like garbage to a scanner.
     for entry in metadata.metadata_log() {
-        reachable
-            .metadata_json
-            .insert(normalize(&entry.metadata_file));
+        reachable.insert(&entry.metadata_file);
     }
     if let Some(current) = table.metadata_location() {
-        reachable.metadata_json.insert(normalize(current));
+        reachable.insert(current);
     }
 
     // The pointer a Hadoop-layout table uses to find its current metadata. A
@@ -204,103 +159,201 @@ pub async fn compute(table: &Table, concurrency: usize) -> Result<ReachableSet> 
     // table that was migrated from a Hadoop catalog still has one — and it
     // matches nothing in the metadata, so a scanner would see it as garbage and
     // delete the only thing that says which `metadata.json` is current.
-    reachable.metadata_json.insert(normalize(&format!(
+    reachable.insert(&format!(
         "{}/metadata/version-hint.text",
         metadata.location().trim_end_matches('/')
-    )));
+    ));
 
-    // **Two flat phases rather than a nested fan-out**, and that is the whole
-    // shape of this function.
-    //
-    // Walking manifests inside a per-snapshot task reads better and bounds
-    // nothing: `s` snapshots each reading `m` manifests puts `s × m` requests
-    // in flight, so the two limits multiply and the real ceiling is whatever
-    // their product happens to be. Flattening makes `concurrency` mean what it
-    // says — the number of object-store requests this computation has
-    // outstanding — which is what an embedder sharing a connection pool needs
-    // it to mean.
-    //
-    // Phase one: every retained snapshot's manifest list. A snapshot kept for
-    // time travel needs its data files as much as the current one does, so this
-    // is all of them, not just the head.
-    let manifest_lists: Vec<(String, ManifestList)> = stream::iter(metadata.snapshots())
-        .map(|snapshot| async move {
-            let path = snapshot.manifest_list().to_string();
-            let list = crate::catalog::read::manifest_list(table, snapshot).await?;
-            Ok::<_, Error>((path, list))
-        })
-        .buffer_unordered(concurrency)
-        // `try_collect` aborts on the first error, which is the property this
-        // computation needs: a partial reachable set looks exactly like a
-        // complete one and would license deleting everything unread.
+    let lists: Vec<ManifestList> = stream::iter(metadata.snapshots())
+        .map(|snapshot| crate::catalog::read::manifest_list(table, snapshot))
+        .buffer_unordered(concurrency.max(1))
+        // Aborts on the first error; see the module's documentation.
         .try_collect()
         .await?;
-
-    // Phase two: every manifest named by any of them, in one flat pass.
-    // Deduplicated first, because snapshots share manifests — an append-only
-    // table's tenth snapshot names the same nine manifests its ninth did, so a
-    // naive walk re-reads the whole history once per snapshot.
-    let mut manifest_paths: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for (list_path, list) in &manifest_lists {
-        reachable.insert_metadata(list_path, None);
-        for entry in list.entries() {
-            reachable.insert_metadata(&entry.manifest_path, Some(recorded(entry.manifest_length)));
-            if seen.insert(normalize(&entry.manifest_path)) {
-                manifest_paths.push(entry.manifest_path.clone());
-            }
-        }
+    for snapshot in metadata.snapshots() {
+        reachable.insert(snapshot.manifest_list());
     }
 
-    // Keyed by path, so the entries a manifest holds are read once however many
-    // snapshots name it. `ManifestFile` is needed to load it, so the first
-    // entry seen for each path is kept.
-    let mut by_path: HashMap<String, &iceberg::spec::ManifestFile> = HashMap::new();
-    for (_, list) in &manifest_lists {
-        for entry in list.entries() {
-            by_path
-                .entry(normalize(&entry.manifest_path))
-                .or_insert(entry);
-        }
+    let manifests = distinct(&lists);
+    for manifest in manifests.values() {
+        reachable.insert(&manifest.manifest_path);
     }
-
-    let files: Vec<Vec<(String, u64)>> = stream::iter(
-        manifest_paths
-            .iter()
-            .filter_map(|p| by_path.get(&normalize(p))),
-    )
-    .map(|manifest_file| {
-        async move {
-            let manifest = crate::catalog::read::manifest(table, manifest_file).await?;
-
-            // Every entry, including `Deleted` ones. A deleted entry names
-            // a file this snapshot removed — but an *older* retained
-            // snapshot still reads it, and reachability is the union over
-            // all of them. The health analyzer skips these; this must not.
-            Ok::<_, Error>(
-                manifest
-                    .entries()
-                    .iter()
-                    .map(|e| {
-                        (
-                            e.file_path().to_string(),
-                            e.data_file().file_size_in_bytes(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
+    let mut files = entries(table, manifests.into_values(), concurrency);
+    while let Some(files) = files.next().await {
+        for (path, _) in files? {
+            reachable.insert(&path);
         }
-    })
-    .buffer_unordered(concurrency)
-    .try_collect()
-    .await?;
-
-    for (path, bytes) in files.into_iter().flatten() {
-        let path = reachable.remember(&path);
-        reachable.data_files.insert(path, bytes);
     }
 
     Ok(reachable)
+}
+
+/// Files an expiration left behind.
+#[derive(Debug, Default)]
+pub struct Unreferenced {
+    /// Each by the name the metadata gives it, with its size where recorded.
+    pub files: Vec<(String, Option<u64>)>,
+    /// Manifest lists and manifests of expired snapshots that could not be read.
+    /// What only they name is not in `files`.
+    pub unread: usize,
+}
+
+/// The files that only the `expired` snapshots of `before` needed, given that
+/// `after` is the table without them.
+///
+/// The two sides fail differently. Reading what is **retained** is
+/// all-or-nothing, for the reason [`compute`] is. An **expired** snapshot whose
+/// manifests cannot be read contributes nothing: that keeps files, and it is
+/// what another maintainer deleting the same ones looks like.
+///
+/// Costs one read per retained manifest list, and beyond that only what expired:
+/// a manifest both sides name is not read, and the retained manifests are
+/// read only when an expired one names a data file.
+pub async fn unreferenced(
+    before: &Table,
+    expired: &HashSet<i64>,
+    after: &Table,
+    concurrency: usize,
+) -> Result<Unreferenced> {
+    let mut found = Unreferenced::default();
+
+    let retained: Vec<ManifestList> = stream::iter(after.metadata().snapshots())
+        .map(|snapshot| crate::catalog::read::manifest_list(after, snapshot))
+        .buffer_unordered(concurrency.max(1))
+        .try_collect()
+        .await?;
+    let retained = distinct(&retained);
+
+    let kept: HashSet<String> = after
+        .metadata()
+        .snapshots()
+        .map(|s| normalize(s.manifest_list()))
+        .chain(statistics(after).map(|(path, _)| normalize(path)))
+        .collect();
+    let gone = before.metadata().snapshots().filter(|s| {
+        expired.contains(&s.snapshot_id()) && !kept.contains(&normalize(s.manifest_list()))
+    });
+    let gone: Vec<(&str, Result<ManifestList>)> = stream::iter(gone)
+        .map(|snapshot| async move {
+            let list = crate::catalog::read::manifest_list(before, snapshot).await;
+            (snapshot.manifest_list(), list)
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await;
+    let mut lists = Vec::new();
+    for (path, list) in gone {
+        match list {
+            Ok(list) => {
+                found.files.push((path.to_string(), None));
+                lists.push(list);
+            }
+            Err(error) => found.skip(path, &error),
+        }
+    }
+
+    let mut manifests = distinct(&lists);
+    manifests.retain(|path, _| !retained.contains_key(path));
+
+    // By normalized path, because a file is one object however two manifests
+    // spell it, and with the spelling it has to be deleted by.
+    let mut candidates: HashMap<String, (String, Option<u64>)> = HashMap::new();
+    let mut read = stream::iter(manifests.into_values())
+        .map(|manifest| async move { (manifest, files_of(before, manifest).await) })
+        .buffer_unordered(concurrency.max(1));
+    while let Some((manifest, files)) = read.next().await {
+        let path = &manifest.manifest_path;
+        match files {
+            Ok(files) => {
+                let size = recorded(manifest.manifest_length);
+                found.files.push((path.clone(), Some(size)));
+                for (path, size) in files {
+                    candidates.insert(normalize(&path), (path, Some(size)));
+                }
+            }
+            Err(error) => found.skip(path, &error),
+        }
+    }
+
+    if !candidates.is_empty() {
+        let mut files = entries(after, retained.into_values(), concurrency);
+        while let Some(files) = files.next().await {
+            for (path, _) in files? {
+                candidates.remove(&normalize(&path));
+            }
+        }
+    }
+    found.files.extend(candidates.into_values());
+    found.files.extend(
+        statistics(before)
+            .filter(|(path, _)| !kept.contains(&normalize(path)))
+            .map(|(path, size)| (path.to_string(), Some(size))),
+    );
+    Ok(found)
+}
+
+impl Unreferenced {
+    fn skip(&mut self, path: &str, error: &Error) {
+        tracing::warn!(
+            file = %path,
+            %error,
+            "metadata of an expired snapshot could not be read; what only it names is not cleaned up"
+        );
+        self.unread += 1;
+    }
+}
+
+/// Statistics and partition statistics, each with its recorded size.
+fn statistics(table: &Table) -> impl Iterator<Item = (&str, u64)> {
+    let metadata = table.metadata();
+    let table = metadata
+        .statistics_iter()
+        .map(|s| (s.statistics_path.as_str(), s.file_size_in_bytes));
+    let partition = metadata
+        .partition_statistics_iter()
+        .map(|s| (s.statistics_path.as_str(), s.file_size_in_bytes));
+    table
+        .chain(partition)
+        .map(|(path, size)| (path, recorded(size)))
+}
+
+/// The manifests these lists name, once each: an append-only table's tenth
+/// snapshot names the same nine manifests its ninth did.
+fn distinct(lists: &[ManifestList]) -> HashMap<String, &ManifestFile> {
+    lists
+        .iter()
+        .flat_map(ManifestList::entries)
+        .map(|manifest| (normalize(&manifest.manifest_path), manifest))
+        .collect()
+}
+
+/// Every file each of these manifests names, a manifest at a time.
+fn entries<'a>(
+    table: &'a Table,
+    manifests: impl Iterator<Item = &'a ManifestFile> + Send + 'a,
+    concurrency: usize,
+) -> impl futures::Stream<Item = Result<Vec<(String, u64)>>> + Send + 'a {
+    Box::pin(
+        stream::iter(manifests)
+            .map(move |manifest| files_of(table, manifest))
+            .buffer_unordered(concurrency.max(1)),
+    )
+}
+
+/// The files a manifest has live, each with its size.
+///
+/// An entry marked deleted is the record of a removal and keeps nothing: every
+/// snapshot that still reads the file has it live in a manifest of its own. Java
+/// counts the same way.
+async fn files_of(table: &Table, manifest: &ManifestFile) -> Result<Vec<(String, u64)>> {
+    let manifest = crate::catalog::read::manifest(table, manifest).await?;
+    let live = manifest.entries().iter().filter(|e| e.is_alive());
+    Ok(live
+        .map(|e| {
+            let size = e.data_file().file_size_in_bytes();
+            (e.file_path().to_string(), size)
+        })
+        .collect())
 }
 
 /// Whether `path` lies inside `location`, comparing whole path segments.
@@ -326,21 +379,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_is_deleted_by_the_name_the_metadata_gives_it() {
-        let mut set = ReachableSet::default();
-        set.insert_metadata("s3a://b/wh//t/m.avro", None);
-        assert!(set.contains("s3://b/wh/t/m.avro"));
-        assert_eq!(
-            set.as_recorded("s3://b/wh/t/m.avro"),
-            "s3a://b/wh//t/m.avro"
-        );
-    }
-
-    #[test]
     fn only_keys_recorded_in_another_bucket_are_outside() {
         let mut set = ReachableSet::default();
         for path in ["s3a://b/t/here", "s3://alias/t/there", "file:/t/local"] {
-            set.insert_metadata(path, None);
+            set.insert(path);
         }
         let outside = set.keys_outside("s3://b/t");
         assert_eq!(
@@ -406,8 +448,7 @@ mod tests {
     #[test]
     fn reachable_lookup_normalizes_the_query() {
         let mut set = ReachableSet::default();
-        set.data_files
-            .insert(normalize("s3://b/wh/t/data/f.parquet"), 1);
+        set.insert("s3://b/wh/t/data/f.parquet");
         // Asked with the other spelling, the answer must still be "reachable".
         assert!(set.contains("s3a://b/wh/t//data/f.parquet"));
         assert!(!set.contains("s3://b/wh/t/data/other.parquet"));

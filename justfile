@@ -53,10 +53,10 @@ coverage:
     cargo llvm-cov --all-features --html
 
 # ============================================================================
-# Quality gates — what CI runs
+# Quality gates
 # ============================================================================
 
-# Everything CI checks, in the order CI checks it
+# Lint, feature matrix, tests, docs and site; CI also runs `deny` and `msrv`
 ci: lint check-all test docs site
 
 lint:
@@ -66,17 +66,9 @@ lint:
 fmt:
     cargo fmt --all
 
-# Build every feature combination that matters.
-#
-# The per-feature loop is the one that earns its runtime: a feature that
-# compiles under `--all-features` can be broken *alone*, because some other
-# crate's feature was switching on the thing it needed. That failure only
-# appears in exactly this build.
-#
-# Warnings are errors here, not only under `--all-features`: `just lint` runs
-# clippy against the full build, so a warning that exists only in a narrower one
-# — code left dead when a feature is off, most often — is invisible everywhere
-# else.
+# Code left dead when a feature is off warns only in that build.
+
+# Build every feature alone, and all and none of them; warnings are errors
 check-all:
     RUSTFLAGS="-D warnings" cargo check --no-default-features
     RUSTFLAGS="-D warnings" cargo check --all-features
@@ -85,36 +77,22 @@ check-all:
         RUSTFLAGS="-D warnings" cargo check --no-default-features --features "$feature" || exit 1; \
     done
 
-# Documentation must build without warnings: a broken intra-doc link is a
-# promise the docs make and cannot keep.
+# API documentation, with broken links as errors
 docs:
     RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
 
 docs-open:
     cargo doc --all-features --no-deps --open
 
-# The documentation site's internal links (requires zola).
-#
-# External links are skipped: a third-party site being down is not a reason to
-# fail a local check.
+# Internal links of the documentation site (requires zola)
 site:
     zola --root site check --skip-external-links
 
-# Advisories, licences, bans, sources (requires cargo-deny).
-#
-# Every ignored advisory in `deny.toml` carries a written reason — an ignore
-# with no argument is a suppressed alarm.
+# Advisories, licences, bans, sources (requires cargo-deny)
 deny:
     cargo deny check
 
-# The cross-engine round trip (requires uv): PyIceberg writes tables, Bergman
-# compacts and rewrites their manifests, PyIceberg reads them back.
-#
-# Every other suite writes with `iceberg-rust` and reads with `iceberg-rust`,
-# which catches spec errors but not disagreements between implementations —
-# so this is the one check whose reader shares no code with Bergman's writer.
-# Opt-in and outside `ci`: it needs Python and fetches PyIceberg, whose
-# version is pinned here so a run is reproducible.
+# PyIceberg writes tables, Bergman maintains them, PyIceberg reads them back (requires uv)
 cross-engine:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -127,20 +105,14 @@ cross-engine:
     BERGMAN_CROSS_ENGINE_DIR="$dir" cargo test --all-features --test cross_engine -- --ignored
     py verify "$dir"
 
-# Verify the declared MSRV against a real toolchain rather than trusting the
-# number in Cargo.toml.
+# Build on the declared MSRV
 msrv:
     @msrv=$(grep '^rust-version' Cargo.toml | cut -d'"' -f2); \
     echo "checking MSRV $msrv"; \
     rustup toolchain install "$msrv" --profile minimal 2>/dev/null || true; \
     cargo "+$msrv" check --all-features
 
-# Build the container image, the way the release does: a static musl binary
-# first, then a distroless image around it.
-#
-# The binary is compiled inside a musl container rather than on this machine, so
-# the recipe works from any dev machine — macOS included, where there is no musl
-# toolchain — and produces the same artifact CI does.
+# Build the container image as the release does; works on macOS too
 image tag="bergman:dev":
     mkdir -p dist
     docker run --rm -v "$PWD":/src:ro -v "$PWD/dist":/out -w /src \

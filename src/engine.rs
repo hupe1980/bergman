@@ -1,7 +1,7 @@
 //! The engine: the public entry point the CLI and every embedder drive.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
@@ -15,11 +15,11 @@ use crate::health::TableHealth;
 use crate::obs::{MaintenanceObserver, NoopObserver, OperationContext};
 use crate::ops::store::{ObjectStore, OpendalStore};
 use crate::plan::{
-    Inspection, MaintenancePlan, OperationKind, OperationOutcome, OperationResult, PlanContext,
-    RunReport, TableOutcome, TablePlan, TableWhy, Uneventful, UneventfulReason, Unexamined,
-    evaluate,
+    Evaluation, Inspection, MaintenancePlan, OperationKind, OperationOutcome, OperationResult,
+    PlanContext, RunReport, TableOutcome, TablePlan, TableWhy, Uneventful, UneventfulReason,
+    Unexamined, evaluate,
 };
-use crate::policy::{Cadence, Config, Decision, Policy, TableFacts, TableRef};
+use crate::policy::{Cadence, Config, Decision, EffectivePolicy, Policy, TableFacts, TableRef};
 
 /// A configured maintenance engine.
 ///
@@ -30,25 +30,32 @@ pub struct Bergman {
     policy: Policy,
     catalogs: Vec<ConnectedCatalog>,
     observer: Arc<dyn MaintenanceObserver>,
-    /// When this process last scanned each table for orphans.
+    /// What this process remembers of each table it has examined.
     ///
-    /// Per-process on purpose; see [`PlanContext::last_orphan_scan`]. It is the
-    /// only mutable state the engine holds, it is an optimisation rather than a
-    /// correctness input, and losing it costs one extra listing.
-    orphan_scans: Mutex<HashMap<TableRef, DateTime<Utc>>>,
-    /// Every table location Bergman has examined, for the *cheap half* of
-    /// orphan removal's nested-table check (see [`crate::ops::orphans`], check
-    /// 5).
+    /// The only mutable state the engine holds, and none of it is needed for
+    /// correctness: losing it costs one extra listing per table.
+    known: Mutex<HashMap<TableRef, Known>>,
+}
+
+/// What one process remembers of one table.
+#[derive(Debug, Default)]
+struct Known {
+    /// Where it lives, for the *cheap half* of orphan removal's nested-table
+    /// check (see [`crate::ops::orphans`], check 5).
     ///
-    /// Populated as tables are examined, which means it is structurally
-    /// incomplete: a table no rule matches, one a rule skips, one outside this
-    /// cycle's selection, or one that failed to load is simply absent — and a
-    /// deliberately-excluded table is exactly the one most likely to be nested
-    /// somewhere it should not be. That is why the check that has to hold is
-    /// [`crate::ops::orphans::nested_table_root`], which reads the listing the
-    /// scan is walking anyway and needs no ledger at all. This is a fast path
-    /// that can refuse before a single object is listed, nothing more.
-    locations: Mutex<HashMap<TableRef, String>>,
+    /// Structurally incomplete: a table no rule matches, one a rule skips, or
+    /// one that failed to load is absent, and a deliberately excluded table is
+    /// the one most likely to be nested somewhere it should not be. The check
+    /// that has to hold is [`crate::ops::orphans::nested_table_root`], which
+    /// reads the listing the scan is walking anyway; this one can only refuse
+    /// before a single object is listed.
+    location: Option<String>,
+    /// When it was last scanned for orphans; see
+    /// [`PlanContext::last_orphan_scan`].
+    scanned_at: Option<DateTime<Utc>>,
+    /// Why that scan was refused or failed. The next one is a day away by
+    /// default, and until then nothing else would say so.
+    scan_problem: Option<String>,
 }
 
 #[derive(Debug)]
@@ -146,25 +153,7 @@ impl BergmanBuilder {
 
     /// Validate the configuration and connect to every catalog.
     pub async fn build(self) -> Result<Bergman> {
-        if self.config.catalogs.is_empty() {
-            return Err(Error::config("no catalogs are configured"));
-        }
-
-        // Every name must be distinct: it is the first segment of every
-        // `TableRef`, so duplicates would make two different tables share an
-        // identity in plans, audit records and rule matching alike.
-        let mut seen = std::collections::HashSet::new();
-        for catalog in &self.config.catalogs {
-            catalog.validate()?;
-            if !seen.insert(&catalog.name) {
-                return Err(Error::config(format!(
-                    "catalog name {:?} is used more than once",
-                    catalog.name
-                )));
-            }
-        }
-
-        let policy = Policy::compile(&self.config)?;
+        let policy = self.config.validate()?;
 
         let mut catalogs = Vec::with_capacity(self.config.catalogs.len());
         for config in &self.config.catalogs {
@@ -181,8 +170,7 @@ impl BergmanBuilder {
             policy,
             catalogs,
             observer: self.observer,
-            orphan_scans: Mutex::new(HashMap::new()),
-            locations: Mutex::new(HashMap::new()),
+            known: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -201,6 +189,11 @@ impl Bergman {
     /// The compiled policy.
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// The names of the configured catalogs.
+    pub fn catalogs(&self) -> impl Iterator<Item = &str> {
+        self.catalogs.iter().map(|c| c.config.name.as_str())
     }
 
     /// Examine every discovered table. Reads only.
@@ -273,6 +266,15 @@ impl Bergman {
     async fn select(&self, catalog: &ConnectedCatalog, selection: &Selection) -> Discovery {
         let Selection::Named(wanted) = selection else {
             let mut found = crate::catalog::discover(&catalog.config, &catalog.client).await;
+            // Dropped and renamed tables are forgotten, or a renamed one would
+            // forever count as another table at its own location. Only a whole
+            // listing says a table is gone.
+            if found.unexamined.is_empty() {
+                let listed: HashSet<&TableRef> = found.tables.iter().map(|d| &d.table).collect();
+                self.known().retain(|table, _| {
+                    table.catalog != catalog.config.name || listed.contains(table)
+                });
+            }
             found
                 .tables
                 .retain(|d| selection.keep(&d.table, &self.policy));
@@ -325,7 +327,7 @@ impl Bergman {
     /// `plan` and [`Bergman::run`] build the identical plan through this method;
     /// `run` then executes it. That is what makes `bergman plan` a true preview
     /// rather than a separate code path that might disagree.
-    pub async fn plan(&self) -> Result<MaintenancePlan> {
+    pub async fn plan(&self) -> MaintenancePlan {
         self.plan_where(&Selection::All, false).await
     }
 
@@ -334,7 +336,7 @@ impl Bergman {
     /// What a daemon's timer means. A rule asking to be evaluated every five
     /// minutes should cost five-minute evaluation of *its* tables, not of every
     /// table a deployment holds.
-    pub async fn plan_due(&self, due: BTreeSet<Cadence>) -> Result<MaintenancePlan> {
+    pub async fn plan_due(&self, due: BTreeSet<Cadence>) -> MaintenancePlan {
         self.plan_where(&Selection::Due(due), false).await
     }
 
@@ -342,7 +344,7 @@ impl Bergman {
     pub async fn plan_matching(&self, pattern: &str) -> Result<MaintenancePlan> {
         let matcher = crate::policy::TableMatcher::new(pattern)
             .map_err(|e| Error::policy(format!("{pattern:?}: {e}")))?;
-        self.plan_where(&Selection::Matching(matcher), false).await
+        Ok(self.plan_where(&Selection::Matching(matcher), false).await)
     }
 
     /// Plan only the tables named.
@@ -350,7 +352,7 @@ impl Bergman {
     /// What an event-driven cycle wants: reacting to one table's commit should
     /// not list a catalog of thousands, and does not. A table the catalog no
     /// longer has is absent from the plan.
-    pub async fn plan_tables(&self, tables: &[TableRef]) -> Result<MaintenancePlan> {
+    pub async fn plan_tables(&self, tables: &[TableRef]) -> MaintenancePlan {
         let wanted = Selection::Named(tables.iter().cloned().collect());
         self.plan_where(&wanted, false).await
     }
@@ -365,7 +367,7 @@ impl Bergman {
     pub async fn plan_rewriting_all(&self, pattern: &str) -> Result<MaintenancePlan> {
         let matcher = crate::policy::TableMatcher::new(pattern)
             .map_err(|e| Error::policy(format!("{pattern:?}: {e}")))?;
-        self.plan_where(&Selection::Matching(matcher), true).await
+        Ok(self.plan_where(&Selection::Matching(matcher), true).await)
     }
 
     /// Say why each operation is, or is not, planned for one table: the
@@ -375,9 +377,7 @@ impl Bergman {
     /// The verdicts come from the evaluation [`Self::plan`] builds its
     /// operations from, so the two cannot disagree.
     pub async fn why(&self, table: &TableRef) -> Result<TableWhy> {
-        let catalog = self
-            .catalog_for(table)
-            .ok_or_else(|| Error::config(format!("no catalog named {:?}", table.catalog)))?;
+        let catalog = self.catalog_holding(table)?;
         let not_maintained = |reason| TableWhy {
             table: table.clone(),
             matched_rule: None,
@@ -396,7 +396,8 @@ impl Bergman {
             Decision::Maintain(policy) => policy,
         };
 
-        let mut why = evaluate(&health, &policy, self.plan_context(table, false), now)
+        let mut why = self
+            .evaluate(&health, &policy, false, now)
             .into_why(table, &policy);
         if !self.policy.window_is_open(now)
             && let Some(window) = self.policy.window()
@@ -415,23 +416,37 @@ impl Bergman {
         Ok(why)
     }
 
-    fn plan_context(&self, table: &TableRef, rewrite_all: bool) -> PlanContext {
-        PlanContext {
-            last_orphan_scan: self
-                .orphan_scans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(table)
-                .copied(),
+    /// Judge one table, with what this process remembers about it.
+    fn evaluate(
+        &self,
+        health: &TableHealth,
+        policy: &EffectivePolicy,
+        rewrite_all: bool,
+        now: DateTime<Utc>,
+    ) -> Evaluation {
+        let known = self.known();
+        let known = known.get(&health.table);
+        let context = PlanContext {
+            last_orphan_scan: known.and_then(|k| k.scanned_at),
             rewrite_all,
+        };
+        let mut evaluation = evaluate(health, policy, context, now);
+        if let Some(problem) = known.and_then(|k| k.scan_problem.as_ref())
+            && !evaluation.plans(OperationKind::RemoveOrphans)
+        {
+            evaluation.note(format!(
+                "the last orphan scan removed nothing, and the next one is \
+                 orphans.min_interval after it: {problem}"
+            ));
         }
+        evaluation
     }
 
-    async fn plan_where(
-        &self,
-        selection: &Selection,
-        rewrite_all: bool,
-    ) -> Result<MaintenancePlan> {
+    fn known(&self) -> MutexGuard<'_, HashMap<TableRef, Known>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn plan_where(&self, selection: &Selection, rewrite_all: bool) -> MaintenancePlan {
         let now = Utc::now();
         let mut tables = Vec::new();
         let mut uneventful = Vec::new();
@@ -501,29 +516,36 @@ impl Bergman {
             plan.deferred = deferred;
         }
 
-        Ok(plan)
+        plan
     }
 
     /// Execute a plan.
     ///
     /// The first method that writes anything.
-    pub async fn run(&self, plan: &MaintenancePlan) -> Result<RunReport> {
+    ///
+    /// Nothing that goes wrong with one table stops the others, so there is no
+    /// error to return: the report says what happened to each, and
+    /// [`RunReport::needs_attention`] whether somebody has to look.
+    pub async fn run(&self, plan: &MaintenancePlan) -> RunReport {
         let run_id = Uuid::new_v4().to_string();
         let started_at = Utc::now();
 
         // A window governs when work *begins*. A cycle already under way runs
         // to completion: stopping mid-rewrite at the window's edge would leave
         // files written and uncommitted, which is worse than finishing.
-        if !self.policy.window_is_open(started_at) {
-            let window = self.policy.window().expect("closed implies declared");
+        if let Some(window) = self.policy.window()
+            && !window.contains(started_at)
+        {
             tracing::info!(%window, "outside the maintenance window; nothing will run");
-            return Ok(RunReport {
+            let (waiting, noted): (Vec<_>, Vec<_>) = plan.tables.iter().partition(|t| t.has_work());
+            return RunReport {
                 started_at,
                 finished_at: Utc::now(),
-                tables: Vec::new(),
-                deferred: plan.tables.iter().map(|t| t.table.clone()).collect(),
+                tables: noted.into_iter().map(|t| t.outcome(Vec::new())).collect(),
+                deferred: waiting.into_iter().map(|t| t.table.clone()).collect(),
+                outside_window: Some(window.to_string()),
                 unexamined: plan.unexamined.clone(),
-            });
+            };
         }
 
         // Tables are maintained concurrently, bounded by `max_parallel_tables`.
@@ -539,34 +561,9 @@ impl Bergman {
                 let catalog = self.catalog_for(&table_plan.table)?;
                 self.observer.table_started(&table_plan.table).await;
 
-                let operations = self
-                    .run_table(catalog, table_plan, run_id)
-                    .await
-                    .unwrap_or_else(|e| {
-                        // The table could not be loaded at all, so no operation
-                        // ran. Reporting it against the first operation the plan
-                        // named — rather than an arbitrary one — keeps the
-                        // failure attached to something the operator recognises.
-                        let kind = table_plan
-                            .operations
-                            .first()
-                            .map_or(OperationKind::ExpireSnapshots, |op| op.kind);
-                        vec![OperationOutcome {
-                            kind,
-                            reason: "table could not be loaded".into(),
-                            result: OperationResult::Failed {
-                                error: e.to_string(),
-                            },
-                            duration: std::time::Duration::ZERO,
-                        }]
-                    });
+                let operations = self.run_table(catalog, table_plan, run_id).await;
 
-                Some(TableOutcome {
-                    table: table_plan.table.clone(),
-                    matched_rule: table_plan.policy.matched_rule.clone(),
-                    operations,
-                    notes: table_plan.notes.clone(),
-                })
+                Some(table_plan.outcome(operations))
             })
             .buffer_unordered(limit)
             // A table the plan names but no configured catalog holds. It cannot
@@ -579,15 +576,16 @@ impl Bergman {
         // one run's report comparable with the next.
         outcomes.sort_by(|a, b| a.table.cmp(&b.table));
 
-        Ok(RunReport {
+        RunReport {
             started_at,
             finished_at: Utc::now(),
             tables: outcomes,
             // Carried through from the plan, so a budgeted run reports what it
             // did not get to rather than looking complete.
             deferred: plan.deferred.clone(),
+            outside_window: None,
             unexamined: plan.unexamined.clone(),
-        })
+        }
     }
 
     /// Resolve one table's effective policy, for `bergman policy explain`.
@@ -596,9 +594,7 @@ impl Bergman {
     /// defaults alone, and [`PolicyExplanation::unread`] says that is what the
     /// answer rests on.
     pub async fn explain(&self, table: &TableRef) -> Result<PolicyExplanation> {
-        let catalog = self
-            .catalog_for(table)
-            .ok_or_else(|| Error::config(format!("no catalog named {:?}", table.catalog)))?;
+        let catalog = self.catalog_holding(table)?;
 
         let read = async {
             let loaded = self.load(catalog, table).await?;
@@ -621,8 +617,7 @@ impl Bergman {
         catalog: &ConnectedCatalog,
         table_plan: &TablePlan,
         run_id: &str,
-    ) -> Result<Vec<OperationOutcome>> {
-        let table = self.load(catalog, &table_plan.table).await?;
+    ) -> Vec<OperationOutcome> {
         let mut outcomes = Vec::new();
 
         for operation in &table_plan.operations {
@@ -660,9 +655,14 @@ impl Bergman {
             // dropped part-way leaves files nothing references — which is what
             // the orphan scanner reclaims — and a commit is one atomic request,
             // so it either happened or did not.
-            let attempt = self.execute(catalog, &table, table_plan, ctx, operation);
-            let outcome = match self.policy.limits().operation_timeout {
-                Some(limit) => match tokio::time::timeout(limit, attempt).await {
+            //
+            // Compaction gets the deadline as well, and stops by itself with a
+            // report of the groups it committed; its own timer is polled first.
+            let limit = self.policy.limits().operation_timeout;
+            let deadline = limit.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+            let attempt = self.execute(catalog, table_plan, ctx, operation, deadline);
+            let outcome = match limit.zip(deadline) {
+                Some((limit, deadline)) => match tokio::time::timeout_at(deadline, attempt).await {
                     Ok(outcome) => outcome,
                     Err(_) => Err(Error::Timeout {
                         table: table_plan.table.to_string(),
@@ -683,6 +683,17 @@ impl Bergman {
                 },
             });
 
+            if operation.kind == OperationKind::RemoveOrphans {
+                self.known()
+                    .entry(table_plan.table.clone())
+                    .or_default()
+                    .scan_problem = match &result {
+                    OperationResult::Refused { reason } => Some(reason.clone()),
+                    OperationResult::Failed { error } => Some(error.clone()),
+                    _ => None,
+                };
+            }
+
             self.observer
                 .operation_finished(ctx, &result, started.elapsed())
                 .await;
@@ -695,18 +706,29 @@ impl Bergman {
             });
         }
 
-        Ok(outcomes)
+        outcomes
     }
 
     async fn execute(
         &self,
         catalog: &ConnectedCatalog,
-        table: &iceberg::table::Table,
         table_plan: &TablePlan,
         ctx: OperationContext<'_>,
         #[cfg_attr(not(feature = "compaction"), allow(unused_variables))]
         operation: &crate::plan::Operation,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<OperationResult> {
+        // Loaded here and not once per table: the operation before this one has
+        // usually moved it, and may have deleted files the older copy names. It
+        // also brings fresh vended credentials after a long rewrite.
+        let table = match self.load(catalog, &table_plan.table).await {
+            Err(e) if e.is_not_found() => {
+                return Ok(OperationResult::NoOp {
+                    detail: "the table no longer exists".into(),
+                });
+            }
+            loaded => &loaded?,
+        };
         let now = Utc::now();
         let ident = crate::catalog::to_table_ident(&table_plan.table)?;
         let env = crate::ops::OpEnv {
@@ -724,11 +746,12 @@ impl Bergman {
             ctx,
             now,
             max_deletes_per_run: self.policy.limits().max_deletes_per_run,
+            deadline,
         };
 
         match ctx.kind {
             OperationKind::ExpireSnapshots => {
-                crate::ops::expire::run(&env, &catalog.client, &table_plan.policy.snapshots).await
+                crate::ops::expire::run(&env, &table_plan.policy.snapshots).await
             }
             OperationKind::RemoveOrphans => {
                 let store = self.object_store(catalog, table)?;
@@ -737,10 +760,10 @@ impl Bergman {
                 // Recorded before the scan rather than after: a scan that
                 // failed halfway through still listed the location, which is
                 // the cost the cadence exists to bound.
-                self.orphan_scans
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(table_plan.table.clone(), now);
+                self.known()
+                    .entry(table_plan.table.clone())
+                    .or_default()
+                    .scanned_at = Some(now);
 
                 crate::ops::orphans::run(
                     &env,
@@ -785,12 +808,10 @@ impl Bergman {
 
     /// Every other table's location, for orphan removal's nested-table check.
     fn other_locations(&self, table: &TableRef) -> Vec<String> {
-        self.locations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.known()
             .iter()
-            .filter(|(known, _)| *known != table)
-            .map(|(_, location)| location.clone())
+            .filter(|(other, _)| *other != table)
+            .filter_map(|(_, known)| known.location.clone())
             .collect()
     }
 
@@ -830,7 +851,12 @@ impl Bergman {
 
         let (health, decision) = match self.examine(catalog, table, now).await {
             Ok(examined) => examined,
-            Err(e) => return Outcome::Failed(e),
+            Err(e) => {
+                if e.is_not_found() {
+                    self.known().remove(table);
+                }
+                return Outcome::Failed(e);
+            }
         };
 
         // Re-decided with the table's own properties, which is the layer that
@@ -840,7 +866,7 @@ impl Bergman {
             return Outcome::Nothing(UneventfulReason::Healthy);
         };
 
-        let evaluation = evaluate(&health, &policy, self.plan_context(table, rewrite_all), now);
+        let evaluation = self.evaluate(&health, &policy, rewrite_all, now);
         let settling = evaluation.is_settling();
 
         match evaluation.into_plan(&health, &policy) {
@@ -896,10 +922,7 @@ impl Bergman {
         // lives inside (see `crate::ops::orphans`, check 5). Recorded here
         // rather than in a separate pass, because every table Bergman will ever
         // maintain comes through this function first.
-        self.locations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(table_ref.clone(), health.location.clone());
+        self.known().entry(table_ref.clone()).or_default().location = Some(health.location.clone());
 
         Ok((health, decision))
     }
@@ -931,6 +954,22 @@ impl Bergman {
     ) -> Result<iceberg::table::Table> {
         let ident = crate::catalog::to_table_ident(table)?;
         catalog.client.load_table(&ident).await.map_err(Error::from)
+    }
+
+    /// The catalog a table is in, or an error when this configuration never
+    /// maintains it: its catalog is not configured, or its namespace is outside
+    /// the ones that catalog is limited to.
+    fn catalog_holding(&self, table: &TableRef) -> Result<&ConnectedCatalog> {
+        let catalog = self
+            .catalog_for(table)
+            .ok_or_else(|| Error::config(format!("no catalog named {:?}", table.catalog)))?;
+        if !catalog.config.holds(&table.namespace) {
+            return Err(Error::config(format!(
+                "{table} is outside the namespaces catalog {:?} is limited to",
+                table.catalog
+            )));
+        }
+        Ok(catalog)
     }
 
     fn catalog_for(&self, table: &TableRef) -> Option<&ConnectedCatalog> {

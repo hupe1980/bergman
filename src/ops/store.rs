@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use iceberg::io;
 
 use crate::error::{Error, Result};
 use crate::ops::delete::FileDeleter;
@@ -74,9 +75,20 @@ impl OpendalStore {
         let (opendal_scheme, config) = match scheme.as_str() {
             "s3" => ("s3", s3_config(&authority, properties)),
             "gs" => ("gcs", gcs_config(&authority, properties)),
-            "abfss" | "wasbs" => ("azdls", azure_config(&authority, properties)),
-            "file" => ("fs", vec![("root".to_string(), "/".to_string())]),
-            "memory" => ("memory", vec![]),
+            "abfss" | "wasbs" => {
+                // The scheme as written: folding `abfs` into `abfss` loses
+                // which of HTTP and HTTPS it asks for.
+                let written = location.split("://").next().unwrap_or(&scheme);
+                (
+                    "azdls",
+                    azure_config(&written.to_ascii_lowercase(), &authority, properties)?,
+                )
+            }
+            "file" => (
+                "fs",
+                StoreConfig::from([("root".to_string(), "/".to_string())]),
+            ),
+            "memory" => ("memory", StoreConfig::new()),
             other => {
                 return Err(Error::Unsupported(format!(
                     "orphan scanning does not support {other}:// locations"
@@ -189,76 +201,132 @@ fn split_location(location: &str) -> Result<(String, String, String)> {
     Ok((scheme, authority, key))
 }
 
-/// Map Iceberg's S3 property names onto `OpenDAL`'s.
+/// Which `OpenDAL` option each Iceberg property sets, for values passed through
+/// as they are. A later row wins over an earlier one.
 ///
-/// The names differ, and the mapping is the whole reason this function exists:
-/// a deployment writes `s3.endpoint` because that is what every other Iceberg
-/// tool reads, and it must reach the listing client too.
-fn s3_config(bucket: &str, properties: &HashMap<String, String>) -> Vec<(String, String)> {
-    let mut config = vec![("bucket".to_string(), bucket.to_string())];
+/// The listing client has to read exactly what `iceberg`'s own storage reads: a
+/// property it misses leaves a table that every operation can read and orphan
+/// removal cannot list. The names are upstream's constants for that reason.
+const S3_VALUES: &[(&str, &str)] = &[
+    (io::S3_ENDPOINT, "endpoint"),
+    (io::S3_REGION, "region"),
+    (io::CLIENT_REGION, "region"),
+    (io::S3_ACCESS_KEY_ID, "access_key_id"),
+    (io::S3_SECRET_ACCESS_KEY, "secret_access_key"),
+    (io::S3_SESSION_TOKEN, "session_token"),
+    (io::S3_ASSUME_ROLE_ARN, "role_arn"),
+    (io::S3_ASSUME_ROLE_EXTERNAL_ID, "external_id"),
+    (io::S3_ASSUME_ROLE_SESSION_NAME, "role_session_name"),
+];
+const S3_FLAGS: &[(&str, &str)] = &[
+    (io::S3_ALLOW_ANONYMOUS, "skip_signature"),
+    (io::S3_DISABLE_EC2_METADATA, "disable_ec2_metadata"),
+    (io::S3_DISABLE_CONFIG_LOAD, "disable_config_load"),
+];
+const GCS_VALUES: &[(&str, &str)] = &[
+    (io::GCS_SERVICE_HOST, "endpoint"),
+    (io::GCS_TOKEN, "token"),
+    (io::GCS_CREDENTIALS_JSON, "credential"),
+];
+const GCS_FLAGS: &[(&str, &str)] = &[
+    (io::GCS_ALLOW_ANONYMOUS, "skip_signature"),
+    (io::GCS_DISABLE_VM_METADATA, "disable_vm_metadata"),
+    (io::GCS_DISABLE_CONFIG_LOAD, "disable_config_load"),
+];
+const ADLS_VALUES: &[(&str, &str)] = &[
+    (io::ADLS_ACCOUNT_NAME, "account_name"),
+    (io::ADLS_ACCOUNT_KEY, "account_key"),
+    (io::ADLS_SAS_TOKEN, "sas_token"),
+    (io::ADLS_TENANT_ID, "tenant_id"),
+    (io::ADLS_CLIENT_ID, "client_id"),
+    (io::ADLS_CLIENT_SECRET, "client_secret"),
+    (io::ADLS_AUTHORITY_HOST, "authority_host"),
+];
 
-    for (iceberg_key, opendal_key) in [
-        ("s3.endpoint", "endpoint"),
-        ("s3.region", "region"),
-        ("s3.access-key-id", "access_key_id"),
-        ("s3.secret-access-key", "secret_access_key"),
-        ("s3.session-token", "session_token"),
-    ] {
-        if let Some(value) = properties.get(iceberg_key) {
-            config.push((opendal_key.to_string(), value.clone()));
-        }
-    }
+type StoreConfig = HashMap<String, String>;
 
-    // Iceberg says "use path-style"; OpenDAL asks the inverse question. MinIO
-    // deployments set this, and getting the polarity wrong makes every request
-    // hit a hostname that does not resolve.
-    if let Some(value) = properties.get("s3.path-style-access") {
-        let path_style = value.eq_ignore_ascii_case("true");
-        config.push((
-            "enable_virtual_host_style".to_string(),
-            (!path_style).to_string(),
-        ));
-    }
+fn mapped(
+    properties: &HashMap<String, String>,
+    values: &[(&str, &str)],
+    flags: &[(&str, &str)],
+) -> StoreConfig {
+    let value = |(from, to): &(&str, &str)| Some((to.to_string(), properties.get(*from)?.clone()));
+    let flag = |(from, to): &(&str, &str)| {
+        is_truthy(properties.get(*from)?).then(|| (to.to_string(), "true".to_string()))
+    };
+    values
+        .iter()
+        .filter_map(value)
+        .chain(flags.iter().filter_map(flag))
+        .collect()
+}
 
+/// What upstream's storage takes for "yes".
+fn is_truthy(value: &str) -> bool {
+    ["true", "t", "1", "on"].contains(&value.to_ascii_lowercase().as_str())
+}
+
+fn s3_config(bucket: &str, properties: &HashMap<String, String>) -> StoreConfig {
+    let mut config = mapped(properties, S3_VALUES, S3_FLAGS);
+    config.insert("bucket".into(), bucket.into());
+    // Iceberg asks "path style?" and defaults to no; OpenDAL asks the opposite
+    // question, and defaults to path style.
+    let path_style = properties
+        .get(io::S3_PATH_STYLE_ACCESS)
+        .is_some_and(|v| is_truthy(v));
+    config.insert(
+        "enable_virtual_host_style".into(),
+        (!path_style).to_string(),
+    );
     config
 }
 
-fn gcs_config(bucket: &str, properties: &HashMap<String, String>) -> Vec<(String, String)> {
-    let mut config = vec![("bucket".to_string(), bucket.to_string())];
-    for (iceberg_key, opendal_key) in [
-        ("gcs.project-id", "project"),
-        ("gcs.oauth2.token", "token"),
-        ("gcs.credentials-json", "credential"),
-    ] {
-        if let Some(value) = properties.get(iceberg_key) {
-            config.push((opendal_key.to_string(), value.clone()));
+fn gcs_config(bucket: &str, properties: &HashMap<String, String>) -> StoreConfig {
+    let mut config = mapped(properties, GCS_VALUES, GCS_FLAGS);
+    config.insert("bucket".into(), bucket.into());
+    // Present at all means yes, whatever its value.
+    if properties.contains_key(io::GCS_NO_AUTH) {
+        for option in [
+            "skip_signature",
+            "disable_vm_metadata",
+            "disable_config_load",
+        ] {
+            config.insert(option.into(), "true".into());
         }
     }
     config
 }
 
-fn azure_config(authority: &str, properties: &HashMap<String, String>) -> Vec<(String, String)> {
-    // `abfss://filesystem@account.dfs.core.windows.net/path`
-    let (filesystem, host) = authority.split_once('@').unwrap_or((authority, ""));
-    let account = host.split('.').next().unwrap_or("");
-
-    let mut config = vec![
-        ("filesystem".to_string(), filesystem.to_string()),
-        (
-            "endpoint".to_string(),
-            format!("https://{account}.dfs.core.windows.net"),
-        ),
-    ];
-    for (iceberg_key, opendal_key) in [
-        ("adls.auth.shared-key.account.name", "account_name"),
-        ("adls.auth.shared-key.account.key", "account_key"),
-        ("adls.sas-token", "sas_token"),
-    ] {
-        if let Some(value) = properties.get(iceberg_key) {
-            config.push((opendal_key.to_string(), value.clone()));
-        }
-    }
-    config
+/// `abfss://filesystem@account.dfs.core.windows.net/path`, and the sovereign
+/// clouds' suffixes in the same place.
+fn azure_config(
+    scheme: &str,
+    authority: &str,
+    properties: &HashMap<String, String>,
+) -> Result<StoreConfig> {
+    let parts = authority.split_once('@').and_then(|(filesystem, host)| {
+        let (account, rest) = host.split_once('.')?;
+        let (_service, suffix) = rest.split_once('.')?;
+        Some((filesystem, account, suffix))
+    });
+    let Some((filesystem, account, suffix)) = parts else {
+        return Err(Error::Unsupported(format!(
+            "{scheme}://{authority} does not name an Azure filesystem and account; \
+             expected {scheme}://filesystem@account.dfs.core.windows.net"
+        )));
+    };
+    let http = if matches!(scheme, "abfs" | "wasb") {
+        "http"
+    } else {
+        "https"
+    };
+    let mut config = mapped(properties, ADLS_VALUES, &[]);
+    config.insert("filesystem".into(), filesystem.into());
+    config.insert(
+        "endpoint".into(),
+        format!("{http}://{account}.dfs.{suffix}"),
+    );
+    Ok(config)
 }
 
 /// An in-memory [`ObjectStore`], for tests.
@@ -355,38 +423,133 @@ mod tests {
         assert!(split_location("/var/lib/wh").is_err());
     }
 
-    #[test]
-    fn iceberg_s3_properties_map_onto_opendal_names() {
-        let props = HashMap::from([
-            ("s3.endpoint".to_string(), "http://minio:9000".to_string()),
-            ("s3.region".to_string(), "us-east-1".to_string()),
-            ("s3.access-key-id".to_string(), "key".to_string()),
-        ]);
-        let config = s3_config("bucket", &props);
+    fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
 
-        assert!(config.contains(&("bucket".into(), "bucket".into())));
-        assert!(config.contains(&("endpoint".into(), "http://minio:9000".into())));
-        assert!(config.contains(&("access_key_id".into(), "key".into())));
+    /// Every value property set to its own name, so a row mapped to the wrong
+    /// option, or to none, shows up by name.
+    fn echoed(rows: &[(&str, &str)]) -> HashMap<String, String> {
+        rows.iter()
+            .map(|(from, _)| (from.to_string(), from.to_string()))
+            .collect()
+    }
+
+    #[cfg(feature = "storage-s3")]
+    #[test]
+    fn every_s3_property_reaches_the_listing_client() {
+        use opendal::Configurator;
+
+        let mut given = echoed(S3_VALUES);
+        given.extend(props(&[
+            ("s3.allow-anonymous", "True"),
+            ("s3.disable-ec2-metadata", "1"),
+            ("s3.disable-config-load", "on"),
+        ]));
+        let c = opendal::services::S3Config::from_iter(s3_config("b", &given)).unwrap();
+        assert_eq!(c.bucket, "b");
+        assert_eq!(c.endpoint.as_deref(), Some("s3.endpoint"));
+        // `client.region` wins, as it does for the reads.
+        assert_eq!(c.region.as_deref(), Some("client.region"));
+        assert_eq!(c.access_key_id.as_deref(), Some("s3.access-key-id"));
+        assert_eq!(c.secret_access_key.as_deref(), Some("s3.secret-access-key"));
+        assert_eq!(c.session_token.as_deref(), Some("s3.session-token"));
+        assert_eq!(c.role_arn.as_deref(), Some("client.assume-role.arn"));
+        assert_eq!(
+            c.external_id.as_deref(),
+            Some("client.assume-role.external-id")
+        );
+        assert_eq!(
+            c.role_session_name.as_deref(),
+            Some("client.assume-role.session-name")
+        );
+        assert!(c.skip_signature && c.disable_ec2_metadata && c.disable_config_load);
     }
 
     #[test]
-    fn path_style_access_inverts_for_opendal() {
-        // Iceberg asks "path style?"; OpenDAL asks "virtual host style?".
+    fn s3_addressing_defaults_to_virtual_hosts_as_the_reads_do() {
+        let style = |given: &[(&str, &str)]| {
+            s3_config("b", &props(given))["enable_virtual_host_style"].clone()
+        };
+        assert_eq!(style(&[]), "true");
+        assert_eq!(style(&[("s3.path-style-access", "false")]), "true");
         // MinIO sets this, and the wrong polarity sends every request to a
         // hostname that does not resolve.
-        let props = HashMap::from([("s3.path-style-access".to_string(), "true".to_string())]);
-        let config = s3_config("bucket", &props);
-        assert!(config.contains(&("enable_virtual_host_style".into(), "false".into())));
+        assert_eq!(style(&[("s3.path-style-access", "true")]), "false");
+        assert_eq!(style(&[("s3.path-style-access", "1")]), "false");
+    }
+
+    #[cfg(feature = "storage-gcs")]
+    #[test]
+    fn every_gcs_property_reaches_the_listing_client() {
+        use opendal::Configurator;
+
+        let parse =
+            |given| opendal::services::GcsConfig::from_iter(gcs_config("b", &given)).unwrap();
+        let c = parse(echoed(GCS_VALUES));
+        assert_eq!(c.endpoint.as_deref(), Some("gcs.service.host"));
+        assert_eq!(c.token.as_deref(), Some("gcs.oauth2.token"));
+        assert_eq!(c.credential.as_deref(), Some("gcs.credentials-json"));
+        assert!(!c.skip_signature);
+
+        for given in [
+            props(&[("gcs.no-auth", "")]),
+            props(&[
+                ("gcs.allow-anonymous", "true"),
+                ("gcs.disable-vm-metadata", "true"),
+                ("gcs.disable-config-load", "true"),
+            ]),
+        ] {
+            let c = parse(given);
+            assert!(c.skip_signature && c.disable_vm_metadata && c.disable_config_load);
+        }
+    }
+
+    #[cfg(feature = "storage-azure")]
+    #[test]
+    fn every_adls_property_reaches_the_listing_client() {
+        use opendal::Configurator;
+
+        let parse = |scheme, host| {
+            let config = azure_config(scheme, host, &echoed(ADLS_VALUES)).unwrap();
+            opendal::services::AzdlsConfig::from_iter(config).unwrap()
+        };
+        let c = parse("abfss", "fs@acct.dfs.core.windows.net");
+        assert_eq!(c.filesystem, "fs");
+        assert_eq!(
+            c.endpoint.as_deref(),
+            Some("https://acct.dfs.core.windows.net")
+        );
+        assert_eq!(c.account_name.as_deref(), Some("adls.account-name"));
+        assert_eq!(c.account_key.as_deref(), Some("adls.account-key"));
+        assert_eq!(c.sas_token.as_deref(), Some("adls.sas-token"));
+        assert_eq!(c.tenant_id.as_deref(), Some("adls.tenant-id"));
+        assert_eq!(c.client_id.as_deref(), Some("adls.client-id"));
+        assert_eq!(c.client_secret.as_deref(), Some("adls.client-secret"));
+        assert_eq!(c.authority_host.as_deref(), Some("adls.authority-host"));
+
+        // A sovereign cloud keeps its suffix, and `wasbs` lists through `dfs`.
+        assert_eq!(
+            parse("wasbs", "fs@acct.blob.core.chinacloudapi.cn")
+                .endpoint
+                .as_deref(),
+            Some("https://acct.dfs.core.chinacloudapi.cn")
+        );
+        assert_eq!(
+            parse("abfs", "fs@acct.dfs.core.windows.net")
+                .endpoint
+                .as_deref(),
+            Some("http://acct.dfs.core.windows.net")
+        );
     }
 
     #[test]
-    fn azure_authority_splits_into_filesystem_and_account() {
-        let config = azure_config("fs@acct.dfs.core.windows.net", &HashMap::new());
-        assert!(config.contains(&("filesystem".into(), "fs".into())));
-        assert!(config.contains(&(
-            "endpoint".into(),
-            "https://acct.dfs.core.windows.net".into()
-        )));
+    fn an_azure_location_without_an_account_is_refused_by_name() {
+        let error = azure_config("abfss", "fs", &HashMap::new()).unwrap_err();
+        assert!(error.to_string().contains("abfss://fs"), "{error}");
     }
 
     #[tokio::test]

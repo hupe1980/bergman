@@ -63,10 +63,13 @@ async fn a_finished_cycle_is_on_the_status_endpoint() {
 
     let mut cycles = Vec::new();
     daemon
-        .run(|c| cycles.push(c.outcome.is_ok()), std::future::pending())
+        .run(
+            |c| cycles.push(c.report.needs_attention()),
+            std::future::pending(),
+        )
         .await
         .unwrap();
-    assert_eq!(cycles, vec![true]);
+    assert_eq!(cycles, vec![false]);
 
     // Served the way the binary serves it.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -87,8 +90,7 @@ async fn a_finished_cycle_is_on_the_status_endpoint() {
     let last = status.last_cycle.expect("the cycle is recorded");
     assert_eq!(last.number, 1);
     assert_eq!(last.trigger, "interval");
-    assert!(last.error.is_none(), "{:?}", last.error);
-    assert!(last.summary.is_some());
+    assert!(!last.summary.is_empty());
 }
 
 /// A catalog of two namespaces: `open`, whose one table answers every load with
@@ -164,7 +166,7 @@ async fn what_cannot_be_examined_reaches_the_report() {
 
     let (uri, _) = partly_readable_catalog(StatusCode::INTERNAL_SERVER_ERROR).await;
     let bergman = connect(&uri).await;
-    let report = bergman.run(&bergman.plan().await.unwrap()).await.unwrap();
+    let report = bergman.run(&bergman.plan().await).await;
     let names: Vec<String> = report.unexamined.iter().map(ToString::to_string).collect();
     assert!(names.contains(&"prod.locked".to_string()), "{names:?}");
     assert!(names.contains(&"prod.open.t".to_string()), "{names:?}");
@@ -184,7 +186,48 @@ async fn an_event_for_a_dropped_table_costs_no_listing_and_no_alarm() {
     let bergman = connect(&uri).await;
     let table = bergman::policy::TableRef::new("prod", ["open"], "t");
     let before = listings.load(Ordering::SeqCst);
-    let plan = bergman.plan_tables(&[table]).await.unwrap();
+    let plan = bergman.plan_tables(&[table]).await;
     assert!(plan.unexamined.is_empty(), "{:?}", plan.unexamined);
     assert_eq!(listings.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn an_event_outside_the_window_waits_for_it_to_open() {
+    // A batch handed to a cycle that may not work is spent: the table would
+    // wait for the next commit, or the next timer, to be looked at again.
+    let hour = |ahead: i64| (chrono::Utc::now() + chrono::Duration::hours(ahead)).format("%H:%M");
+    let shut = format!("maintenance_window = \"{}-{} UTC\"", hour(2), hour(3));
+    for (limits, cycles) in [("", 1), (shut.as_str(), 0)] {
+        let uri = empty_catalog().await;
+        // A schedule nothing reaches, so that only the event can start a cycle.
+        let config = Config::from_toml(&format!(
+            "[[catalogs]]\nname = \"prod\"\nuri = \"{uri}\"\n\n[limits]\n{limits}\n\n\
+             [[rules]]\nmatch = \"prod.**\"\nschedule = \"0 0 {} 1 *\"\n",
+            if chrono::Utc::now().format("%m-%d").to_string() == "01-15" {
+                20
+            } else {
+                15
+            }
+        ))
+        .unwrap();
+        let bergman = Bergman::builder(config).build().await.unwrap();
+        let daemon = Daemon::new(
+            Arc::new(bergman),
+            DaemonConfig {
+                max_cycles: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (events, stream) = bergman::sched::channel(Duration::ZERO);
+        let table = bergman::policy::TableRef::new("prod", ["open"], "t");
+        assert!(events.notify(table));
+
+        let patience = tokio::time::sleep(Duration::from_millis(500));
+        let ran = daemon
+            .run_with_events(|_| (), Some(stream), patience)
+            .await
+            .unwrap();
+        assert_eq!(ran, cycles, "{limits:?}");
+    }
 }

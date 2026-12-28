@@ -34,15 +34,15 @@ use iceberg::scan::FileScanTask;
 use iceberg::spec::DataFileFormat;
 use iceberg::table::Table;
 
-use crate::commit::{BranchRetention, FileRef, RewriteFiles, SnapshotProducer, TableCommitter};
+use crate::commit::{FileRef, RewriteFiles, SnapshotProducer, TableCommitter};
 use crate::error::{Error, Result};
 use crate::health::PartitionKey as HealthPartitionKey;
-use crate::obs::{MaintenanceObserver, OperationContext};
+use crate::obs::OperationContext;
 use crate::ops::reachability::normalize;
 use crate::ops::{MAX_COMMIT_ATTEMPTS, OpEnv, TableLoader, retry_delay};
 use crate::plan::{Changes, OperationResult};
 use crate::policy::{EffectiveCompaction, SortColumn, TableRef};
-use crate::util::human_bytes;
+use crate::util::{human_bytes, plural};
 
 /// How many file groups may fail in a row before compaction gives up on a table
 /// for this cycle.
@@ -128,7 +128,6 @@ struct Job<'a> {
     loader: &'a dyn TableLoader,
     committer: &'a dyn TableCommitter,
     settings: &'a Settings,
-    observer: &'a dyn MaintenanceObserver,
     ctx: OperationContext<'a>,
     /// How much machine one group's rewrite may use.
     tuning: rewrite::Tuning,
@@ -275,12 +274,11 @@ struct Settings {
 impl Settings {
     /// Whether one scanned file earns a place in a rewrite.
     ///
-    /// The executor's version of [`crate::policy::EffectiveCompaction::is_eligible`],
-    /// and exact where the planner's is not: the planner reads manifests, which
-    /// do not say which data file a delete applies to, while a `FileScanTask`
-    /// carries precisely the deletes that apply to it. So the planner is
-    /// conservative — a delete-triggered partition offers all its files — and
-    /// this narrows that to the files a rewrite actually improves.
+    /// Too small, oversized, or carrying deletes, whatever its size: the line
+    /// Spark draws in `SizeBasedFileRewriter.filterFiles`. Exact where the
+    /// planner is conservative: a manifest does not say which data file a delete
+    /// applies to, so a delete-triggered partition offers all its files, while a
+    /// `FileScanTask` carries precisely the deletes that apply to it.
     fn is_eligible(&self, task: &FileScanTask) -> bool {
         self.rewrite_all
             || !task.deletes().is_empty()
@@ -444,14 +442,13 @@ async fn compact(
     // and finding delete files that apply to nothing at all. The manifest index
     // comes with it, because the scan omits a file's partition and a delete
     // file's format and both are needed per group.
-    let mut state = TableState::of(table.clone()).await?;
+    let state = TableState::of(table.clone()).await?;
 
     let job = Job {
         ident: env.ident,
         loader: env.loader,
         committer: env.committer,
         settings: &resolved,
-        observer: env.observer,
         ctx: env.ctx,
         tuning: rewrite::Tuning {
             parallelism: env.compaction_parallelism,
@@ -459,91 +456,24 @@ async fn compact(
         },
     };
 
-    let groups = job.build_groups(&state, partitions)?;
+    // What the groups before the deadline achieved is committed, and is reported
+    // whatever became of the rest.
     let mut outcome = CompactOutcome::default();
-    let mut touched: HashSet<HealthPartitionKey> = HashSet::new();
-    let mut consecutive_failures = 0usize;
-
-    // Each group commits on its own, so one conflict costs one group's work
-    // rather than the table's. Partial progress is progress — it is what makes
-    // compacting an actively-written table tractable at all.
-    for group in &groups {
-        match job.rewrite_and_commit(&state, group).await {
-            Ok(Some(stats)) => {
-                outcome.leave_out(&group.to_string(), &stats.left_out);
-                if stats.files_removed == 0 {
-                    continue;
-                }
-                outcome.groups += 1;
-                touched.insert(group.partition.clone());
-                outcome.files_removed += stats.files_removed;
-                outcome.deletes_retired += stats.deletes_retired;
-                outcome.files_written += stats.files_written;
-                outcome.bytes_read += stats.bytes_read;
-                outcome.bytes_written += stats.bytes_written;
-                consecutive_failures = 0;
-
-                // That commit moved `main`. The next group is offered against
-                // the snapshot this one produced, not the one the plan was
-                // built on — otherwise it loses its compare-and-swap to us and
-                // pays a full read and write of its data to discover it. This
-                // read is metadata only, and it is the same read the retry
-                // would have done anyway; doing it here means doing it *before*
-                // the wasted rewrite rather than after.
-                match TableState::load(job.loader, job.ident).await {
-                    Ok(fresh) => state = fresh,
-                    // The table cannot be re-read, so no later group can be
-                    // offered honestly. Stopping keeps what has been committed
-                    // and says why; carrying on would mean rewriting groups
-                    // against a snapshot known to be stale.
-                    Err(e) => {
-                        outcome.skipped.push(format!(
-                            "stopped after {} groups: the table could not be re-read ({e})",
-                            outcome.groups
-                        ));
-                        break;
-                    }
-                }
+    let work = job.run(state, partitions, &mut outcome);
+    match env.deadline {
+        None => work.await?,
+        Some(deadline) => match tokio::time::timeout_at(deadline, work).await {
+            Ok(done) => done?,
+            Err(_) => {
+                outcome.failure = Some(Failure::Error);
+                outcome.skipped.push(format!(
+                    "stopped by limits.operation_timeout after {} groups; the rest are \
+                     left for the next cycle",
+                    outcome.groups
+                ));
             }
-            Ok(None) => {}
-            Err(e) => {
-                consecutive_failures += 1;
-                outcome.skip(&group.to_string(), &e);
-            }
-        }
-
-        // A group that fails has already read and written its whole file group
-        // to find out. When several in a row fail, the reason is almost never
-        // the group: it is the table being written hard, a credential that
-        // stopped working, a catalog refusing the commit. Carrying on spends a
-        // full rewrite per group to be told the same thing, and on a table with
-        // a hundred groups that is the entire cycle's I/O budget burned on
-        // work that lands nowhere.
-        //
-        // So the operation stops and says so. Nothing is lost: no group's
-        // failure changed the table, and the next cycle replans from wherever
-        // the table actually is. Spark bounds the same thing with
-        // `partial-progress.max-failed-commits`.
-        if consecutive_failures >= MAX_CONSECUTIVE_GROUP_FAILURES {
-            outcome.skipped.push(format!(
-                "stopped after {consecutive_failures} groups failed in a row; \
-                 the rest are left for the next cycle rather than rewritten to \
-                 reach the same answer"
-            ));
-            break;
-        }
+        },
     }
-    outcome.partitions = touched.len();
-
-    // A delete file that applies to no live data file is pure read overhead:
-    // every scan still opens it and it hides nothing. Retiring those is the
-    // cheapest win compaction has, and it is the operation that finally clears
-    // up after a rewrite that could not retire a shared delete file at the time.
-    match job.drop_dangling_deletes().await {
-        Ok(count) => outcome.dangling_deletes_removed = count,
-        Err(e) => outcome.skip("dangling deletes", &e),
-    }
-
     Ok(describe(&outcome))
 }
 
@@ -565,22 +495,25 @@ fn describe(outcome: &CompactOutcome) -> OperationResult {
     let mut parts = Vec::new();
     if outcome.groups > 0 {
         parts.push(format!(
-            "{} files ({}) rewritten into {} ({}) across {} groups in {} partitions",
-            outcome.files_removed,
+            "{} ({}) rewritten into {} ({}) across {} in {}",
+            plural(outcome.files_removed, "file"),
             human_bytes(outcome.bytes_read),
             outcome.files_written,
             human_bytes(outcome.bytes_written),
-            outcome.groups,
-            outcome.partitions,
+            plural(outcome.groups, "group"),
+            plural(outcome.partitions, "partition"),
         ));
     }
     if outcome.deletes_retired > 0 {
-        parts.push(format!("{} delete files retired", outcome.deletes_retired));
+        parts.push(format!(
+            "{} retired",
+            plural(outcome.deletes_retired, "delete file")
+        ));
     }
     if outcome.dangling_deletes_removed > 0 {
         parts.push(format!(
-            "{} dangling delete files removed",
-            outcome.dangling_deletes_removed
+            "{} removed",
+            plural(outcome.dangling_deletes_removed, "dangling delete file")
         ));
     }
     if !outcome.skipped.is_empty() {
@@ -632,6 +565,92 @@ async fn plan_all(table: &Table) -> Result<Vec<FileScanTask>> {
 }
 
 impl Job<'_> {
+    /// Rewrite the partitions group by group, then retire the delete files that
+    /// left with nothing to apply to.
+    ///
+    /// Each group commits on its own, so one conflict costs one group's work
+    /// rather than the table's. Partial progress is progress — it is what makes
+    /// compacting an actively-written table tractable at all — and `outcome`
+    /// holds it even when this is cancelled half-way.
+    async fn run(
+        &self,
+        mut state: TableState,
+        partitions: &[HealthPartitionKey],
+        outcome: &mut CompactOutcome,
+    ) -> Result<()> {
+        let mut touched: HashSet<HealthPartitionKey> = HashSet::new();
+        let mut consecutive_failures = 0usize;
+
+        for group in self.build_groups(&state, partitions)? {
+            let moved = match self.rewrite_and_commit(&state, &group).await {
+                Ok(Some(stats)) => {
+                    outcome.leave_out(&group.to_string(), &stats.left_out);
+                    let committed = stats.files_removed > 0;
+                    if committed {
+                        outcome.groups += 1;
+                        touched.insert(group.partition.clone());
+                        outcome.partitions = touched.len();
+                        outcome.files_removed += stats.files_removed;
+                        outcome.deletes_retired += stats.deletes_retired;
+                        outcome.files_written += stats.files_written;
+                        outcome.bytes_read += stats.bytes_read;
+                        outcome.bytes_written += stats.bytes_written;
+                        consecutive_failures = 0;
+                    }
+                    committed
+                }
+                // Somebody else did this group's work.
+                Ok(None) => true,
+                Err(e) => {
+                    consecutive_failures += 1;
+                    outcome.skip(&group.to_string(), &e);
+                    e.is_replan()
+                }
+            };
+
+            // A group that fails has already read and written its whole file
+            // group to find out. When several in a row fail, the reason is
+            // almost never the group: it is the table being written hard, a
+            // credential that stopped working, a catalog refusing the commit.
+            // Nothing is lost by stopping: no group's failure changed the table,
+            // and the next cycle replans from wherever it is. Spark bounds the
+            // same thing with `partial-progress.max-failed-commits`.
+            if consecutive_failures >= MAX_CONSECUTIVE_GROUP_FAILURES {
+                outcome.skipped.push(format!(
+                    "stopped after {consecutive_failures} groups failed in a row; \
+                     the rest are left for the next cycle rather than rewritten to \
+                     reach the same answer"
+                ));
+                break;
+            }
+
+            // The next group is offered against the table as it now is.
+            // Otherwise it reads and writes its data first and loses its
+            // compare-and-swap afterwards.
+            if moved {
+                match TableState::load(self.loader, self.ident).await {
+                    Ok(fresh) => state = fresh,
+                    Err(e) => {
+                        outcome.skipped.push(format!(
+                            "stopped after {} groups: the table could not be re-read ({e})",
+                            outcome.groups
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // A delete file that applies to no live data file is pure read overhead:
+        // every scan still opens it and it hides nothing. This is what clears up
+        // after a rewrite that could not retire a shared one at the time.
+        match self.drop_dangling_deletes().await {
+            Ok(count) => outcome.dangling_deletes_removed = count,
+            Err(e) => outcome.skip("dangling deletes", &e),
+        }
+        Ok(())
+    }
+
     /// Split the planned partitions into the units that will each become one
     /// commit.
     ///
@@ -1035,28 +1054,10 @@ impl Job<'_> {
             added: written,
         };
 
-        let retention = BranchRetention::load(table).await?;
-        let producer = SnapshotProducer::new(table, retention);
+        let producer = SnapshotProducer::new(table, self.tuning.read_concurrency);
         let Some((requirements, updates)) = producer.rewrite_files(&rewrite).await? else {
             return Ok(None);
         };
-
-        // The superseded files are announced before the commit that drops them,
-        // so an observer sees what a rewrite is about to replace.
-        //
-        // Whole files only. A blob reference names a deletion vector inside a
-        // Puffin container that other, live vectors may share, and this hook's
-        // contract is "these paths are about to stop existing" — which is untrue
-        // of the container and is exactly the misreading that deletes live
-        // deletes. Dropping the entry is the commit's business; the file is the
-        // orphan scanner's, once nothing names it at all.
-        let announced: Vec<String> = rewrite
-            .removed
-            .iter()
-            .filter(|r| !r.is_blob())
-            .map(|r| r.path.clone())
-            .collect();
-        self.observer.deleting_files(self.ctx, &announced).await?;
 
         crate::ops::commit(
             self.committer,
@@ -1094,8 +1095,7 @@ impl Job<'_> {
             return Ok(0);
         };
 
-        let retention = BranchRetention::load(&table).await?;
-        let producer = SnapshotProducer::new(&table, retention);
+        let producer = SnapshotProducer::new(&table, self.tuning.read_concurrency);
 
         // The cheap question first, from the manifest list alone. Most tables
         // hold no delete file at all, and for those the whole operation is one
@@ -1117,22 +1117,15 @@ impl Job<'_> {
             return Ok(0);
         }
 
+        let count = dangling.len();
         let rewrite = RewriteFiles {
-            removed: dangling.clone(),
+            removed: dangling,
             added: Vec::new(),
         };
         let Some((requirements, updates)) = producer.rewrite_files(&rewrite).await? else {
             return Ok(0);
         };
 
-        // Whole files only, for the reason in `rewrite_once`: retiring a
-        // deletion vector drops a manifest entry, never a Puffin file.
-        let announced: Vec<String> = dangling
-            .iter()
-            .filter(|r| !r.is_blob())
-            .map(|r| r.path.clone())
-            .collect();
-        self.observer.deleting_files(self.ctx, &announced).await?;
         crate::ops::commit(
             self.committer,
             self.loader,
@@ -1143,7 +1136,7 @@ impl Job<'_> {
         )
         .await?;
 
-        Ok(dangling.len())
+        Ok(count)
     }
 }
 
@@ -1382,7 +1375,6 @@ mod tests {
             loader: &NoLoad,
             committer: &committer,
             settings: &settings,
-            observer: &crate::obs::NoopObserver,
             ctx,
         };
 
@@ -1502,7 +1494,6 @@ mod tests {
             loader: &NoLoad,
             committer: &committer,
             settings: &settings,
-            observer: &crate::obs::NoopObserver,
             ctx,
         };
 
@@ -1539,7 +1530,6 @@ mod tests {
             loader: &NoLoad,
             committer: &committer,
             settings: &settings,
-            observer: &crate::obs::NoopObserver,
             ctx,
         };
 

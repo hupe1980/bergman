@@ -5,8 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Advisories land between pull requests, so the tree is re-checked weekly
-    # rather than only when someone happens to push.
+    # Advisories land between pull requests.
     - cron: "0 6 * * 1"
 
 permissions:
@@ -19,8 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run each check separately so a licence problem and an advisory are
-        # two distinct red marks rather than one opaque failure.
+        # One red mark per kind of problem.
         checks: [advisories, licenses, bans, sources]
     steps:
       - uses: actions/checkout@v5

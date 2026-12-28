@@ -5,6 +5,83 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Bergman is pre-1.0: **breaking changes land in minor versions**, each with a migration note.
 
+## [0.8.0] — 2026-12-28
+
+**Upgrade if anything else writes to the tables you compact.** A snapshot written by 0.7.0 or earlier
+did not record which files it removed. A Java writer (Spark, Flink) checks exactly that record before it
+commits merge-on-read deletes against files it read earlier. Without it, a `DELETE`, `UPDATE` or `MERGE`
+running while Bergman compacted could commit against a file the table no longer had, and the rows it
+deleted stayed in the table. Rewriting does not remove them; repeat the statement if you suspect one was lost.
+
+### Breaking
+
+- **S3 buckets are addressed as virtual hosts** when orphan removal lists them, as every other operation
+  already did. Set `"s3.path-style-access" = "true"` for MinIO and other S3-compatible stores, if it is
+  not set yet.
+- **The daemon evaluates the interval tables as soon as it starts**, not one interval later. An interval
+  of zero is refused.
+- **`/events` answers `400` for a catalog that is not configured** and `503` when 10,000 tables are
+  waiting or the daemon is stopping. Both were `202` before. An empty token is refused.
+- **`bergman policy lint` makes every check `run` makes at startup.** A schedule that never occurs
+  (`0 0 30 2 *`), a `max_input_files` below 2 and an empty `token_env` value are errors, and a rule that
+  names no configured catalog is a warning.
+- **Expiring a format v1 table that has tags, other branches or a branch retention is refused**, because
+  `iceberg` 0.11.0 drops them when it loads the table. Upgrade the table to v2.
+- Orphan removal is refused when another table has the same location.
+- JSON: a cycle in `/status` carries `summary` and `outside_window` instead of `error`; a report gains
+  `outside_window`; `policy lint` gains `warnings`; `daemon --format json` prints one line per cycle.
+- Compaction writes no deletion record to the audit log any more. It deletes nothing: the files it
+  replaced stay until their snapshots expire.
+- Library: `plan`, `plan_due`, `plan_tables` and `run` return their value instead of a `Result`;
+  `Cycle.report` replaces `Cycle.outcome`; `ops::expire::run` takes only the environment and the settings;
+  `SnapshotProducer::new` takes the table and the I/O concurrency; `OpEnv` gains `deadline`;
+  `SnapshotHealth` gains `refs`; `obs::serve` takes a bound listener (`obs::listen`) and an
+  `EventEndpoint`; `EventToken::new` returns a `Result`. `ReachableSet`'s fields are private.
+  `BranchRetention`, `EffectiveCompaction::is_eligible`, `PartitionHealth::large_file_count` and
+  `equality_delete_record_count` are gone.
+
+A 0.7.0 `bergman.toml` parses unchanged unless it holds one of the settings refused above.
+
+### Added
+
+- **Every commit carries the run id**, snapshot expiration included, so a catalog's audit log joins
+  Bergman's completely.
+- `bergman_unexamined` and `bergman_last_cycle_timestamp_seconds`, for alerting on a daemon that sees too
+  little or has stopped. Duration buckets reach two hours.
+- A run or cycle that finds the maintenance window shut says so, and names the tables left waiting.
+- A problem that stopped an orphan scan is repeated as a note until the next scan, and a policy warning is
+  a note on the plan rather than a log line.
+- Orphan removal reads every storage property the other operations read: assumed roles, anonymous access,
+  and all Google Cloud Storage and Azure settings, sovereign clouds included.
+- `bergman status --daemon` takes `host:port`. Commands that take a table accept `\.` for a dot in a name.
+- `Bergman::catalogs`.
+
+### Fixed
+
+- **Each operation of a run works on the table as the one before left it**
+  ([#13](https://github.com/hupe1980/bergman/issues/13)). Expiring after compacting could leave files
+  behind and report too few snapshots, and orphan removal after expiring failed.
+- **Equality deletes are applied in one pass over the data**, however many delete files a group has. What
+  is held in memory is the delete keys, each once; before, it could be the data. A group whose keys do not
+  fit into `max_sort_memory` fails and says so. A delete on a nested or dropped column is refused by name.
+- A table whose partition fields are all `void` is compacted. A position delete for a file that is gone
+  is retired.
+- A partition that still receives deletes has not settled.
+- `operation_timeout` no longer hides what a compaction had committed: the groups that finished are
+  reported.
+- A commit that ends in a conflict or a `503` after a retry is looked up in the table before it is
+  reported as lost.
+- A manifest rewrite no longer repeats itself on a table it cannot improve, and its snapshot carries the
+  table's totals.
+- Row groups default to 128 MiB, as in Iceberg.
+- Events are kept while the maintenance window is shut, and a burst of events for one table waits once. A
+  window that lies wholly inside the hour a clock change skips is passed over.
+- Tables that were dropped or renamed no longer count as living in another table's location.
+- `bergman why` and `policy explain` refuse a table outside the configured `namespaces`.
+- A mistyped `--log` filter is an error, and a closed pipe (`bergman plan | head`) ends quietly.
+- `header.*` properties are not sent to an OAuth2 server on another host.
+- Counts of one read as such: `1 table, 1 operation succeeded`.
+
 ## [0.7.0] — 2026-12-27
 
 **Upgrade if you compact tables holding imported files, or remove orphans from tables that share

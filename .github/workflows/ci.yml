@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -28,29 +31,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The test suite needs no containers and no cloud credentials — local
-        # filesystem and in-memory storage are always compiled in — which is
-        # what makes running it on both platforms cheap enough to be routine.
-        #
-        # No Windows. Bergman publishes no Windows binary (see the release
-        # workflow for why), and it could not be tested properly there in any
-        # case: `iceberg`'s `LocalFsStorage::normalize_path` prepends `/` to any
-        # path lacking one, so a Windows drive path becomes `/C:/…` however the
-        # `file://` URL is spelled, and five of the integration suites build a
-        # real table on disk. Testing a platform nothing ships to, and only
-        # two-thirds of it, is a job that costs more than it says.
+        # No containers or credentials needed. No Windows: nothing ships for it, and
+        # `iceberg`'s local file system mangles drive paths.
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v5
 
-      # DataFusion, Arrow, Parquet and aws-lc link statically into the library,
-      # the binary and each of a dozen integration-test binaries, so this job
-      # writes several gigabytes even with debug info trimmed (see
-      # `[profile.dev]` in Cargo.toml). A runner that fills up does not report a
-      # full disk — the linker mmaps its output, the filesystem cannot back the
-      # pages, and `rust-lld` dies with SIGBUS and an LLVM stack dump that reads
-      # like a compiler bug. The preinstalled SDKs nothing here uses are worth
-      # ~25 GB.
+      # A full disk shows up as `rust-lld` dying with SIGBUS. The SDKs removed
+      # here free ~25 GB.
       - name: Reclaim runner disk
         if: runner.os == 'Linux'
         run: |
@@ -66,10 +54,7 @@ jobs:
     name: Feature matrix
     runs-on: ubuntu-latest
 
-    # Warnings are errors here, not only under `--all-features`. The lint job
-    # runs clippy against the full build, so a warning that exists *only* in a
-    # narrower one — code left dead when a feature is off, most often — is
-    # invisible to every other job in this file.
+    # Code left dead when a feature is off warns only in that build.
     env:
       RUSTFLAGS: -D warnings
 
@@ -84,10 +69,8 @@ jobs:
       - name: All features
         run: cargo check --all-features
 
-      # The check that earns its runtime. A feature that compiles under
-      # `--all-features` can be broken on its own, because another crate's
-      # feature unification was quietly switching on what it needed. That
-      # failure appears in this build and nowhere else.
+      # A feature can compile under `--all-features` and be broken alone, when
+      # another crate's feature switched on what it needed.
       - name: Each feature alone
         run: |
           for feature in cli catalog-rest compaction storage-s3 storage-gcs storage-azure metrics; do
@@ -108,18 +91,10 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
-      # The declared MSRV is checked against a real toolchain rather than
-      # trusted: the number in Cargo.toml is a claim until something compiles
-      # with it.
       - run: cargo check --all-features
 
-  # Advisories, licences, bans and sources. Not a nice-to-have: the tree is
-  # rustls-only on purpose — a native-tls dependency creeping in would make the
-  # static musl build stop being static — and nothing but this notices.
-  #
-  # Every ignored advisory in `deny.toml` carries a written reason. One with no
-  # argument is a suppressed alarm, and this job is what makes somebody write
-  # the argument down.
+  # Advisories, licences, bans and sources. Keeps the tree rustls-only, which the
+  # static musl build depends on.
   deny:
     name: Advisories and licences
     runs-on: ubuntu-latest
@@ -129,10 +104,7 @@ jobs:
         with:
           command: check
 
-  # The documentation is part of the deliverable, and a broken internal link is
-  # a promise it cannot keep. `zola check` catches those; external links are not
-  # checked in CI, because a third-party site being down is not a reason to fail
-  # a pull request.
+  # Internal links only: a third-party site being down must not fail a pull request.
   site:
     name: Documentation site
     runs-on: ubuntu-latest
@@ -150,8 +122,6 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # A broken intra-doc link is a promise the documentation makes and
-      # cannot keep.
       - run: cargo doc --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -162,11 +132,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The musl targets releases publish, built exactly the way the release
-        # workflow builds them: on a runner of their own architecture, so
-        # nothing is cross-compiled and nothing is emulated. Keeping the two in
-        # step is the point of this job — a release target that stopped
-        # building should fail a pull request, not a tag.
+        # The musl targets, built as the release workflow builds them, so one that
+        # stops building fails a pull request and not a tag.
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }

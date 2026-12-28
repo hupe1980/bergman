@@ -3,40 +3,44 @@
 //! | Stage | Who | Why |
 //! |---|---|---|
 //! | Scan + **positional** deletes | upstream `ArrowReader` | A positional delete becomes a Parquet `RowSelection`, so deleted rows are never decoded. |
-//! | **Equality** deletes | `DataFusion` hash anti-join | Upstream evaluates one predicate term *per delete row* against every batch — `data rows × delete rows`. A hash anti-join is their sum, and spills. |
+//! | **Equality** deletes | `DataFusion` hash anti-join | Upstream evaluates one predicate term *per delete row* against every batch — `data rows × delete rows`. A hash anti-join is their sum. |
 //! | Sort | `DataFusion` | Spills, so no group is too large to sort. |
 //! | Write | upstream `RollingFileWriter` | Real Iceberg `DataFile`s with full column metrics. |
 //!
-//! # The sequence-number rule is already applied
+//! # The sequence-number rule is part of the join
 //!
-//! An equality delete applies only to data files with a *lower* sequence number.
-//! Upstream's scan enforces that when it builds each task's delete list
-//! (`delete_file_index.rs`), so `FileScanTask::deletes` holds exactly the deletes
-//! that apply and the anti-join needs no sequence column.
+//! An equality delete applies only to data files with a *lower* sequence number,
+//! so two files of one group can have different deletes, and matching a file
+//! against one that does not apply to it would remove live rows. Each data row
+//! therefore carries its file's sequence number and each delete the highest one
+//! it applies to, and a match needs the first not to exceed the second.
 //!
-//! Tasks are grouped by their delete set because two files in one group can have
-//! *different* ones, and anti-joining a file against a delete that does not apply
-//! to it would remove live rows.
+//! With that, one scan of the data and one read of each delete file serve the
+//! whole group, however the deletes arrived: a stream that commits one a minute
+//! leaves every data file with a set of its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::array::{Array, AsArray, Int64Array};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::streaming::StreamingTable;
-use datafusion::common::Column;
-use datafusion::common::JoinType;
+use datafusion::common::{Column, JoinType, NullEquality};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::Operator;
+use datafusion::functions_aggregate::expr_fn::max;
+use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
-use datafusion::prelude::{Expr, SessionContext, binary_expr};
+use datafusion::prelude::{DataFrame, Expr, SessionContext};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::io::FileIO;
 use iceberg::metadata_columns::RESERVED_FIELD_ID_FILE;
-use iceberg::scan::FileScanTask;
-use iceberg::spec::DataContentType;
+use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
+use iceberg::spec::{DataContentType, NestedFieldRef};
 use iceberg::table::Table;
 use iceberg::writer::IcebergWriter;
 
@@ -52,14 +56,8 @@ pub(super) struct Written {
 
 /// Read a file group with its deletes applied and write replacements.
 ///
-/// One plan for the whole group: each bucket contributes a scan with its own
-/// anti-join, the buckets are unioned, and the sort — if any — runs once over
-/// the union. Sorting per bucket instead would be subtly wrong in the most
-/// common case there is: deletes arriving incrementally put a partition's files
-/// in *different* buckets (a delete at sequence 6 applies to a file written at
-/// 5 but not to one written at 7), so a per-bucket sort would leave the output
-/// files sorted in runs rather than globally — clustered-looking metadata over
-/// unclustered files.
+/// One plan for the whole group, so that the sort — if any — runs once over all
+/// of it and each output file covers a range of its own.
 pub(super) async fn rewrite_group(
     table: &Table,
     group: &[&FileScanTask],
@@ -68,25 +66,14 @@ pub(super) async fn rewrite_group(
     memory_budget: u64,
     tuning: Tuning,
 ) -> Result<Written> {
-    let buckets = bucket_by_equality_deletes(group);
-    let ctx = session(memory_budget, tuning.parallelism)?;
-
-    let mut combined: Option<datafusion::prelude::DataFrame> = None;
-    for (index, (deletes, tasks)) in buckets.iter().enumerate() {
-        let df = bucket_frame(&ctx, table, tasks, deletes, index, tuning).await?;
-        combined = Some(match combined {
-            None => df,
-            Some(existing) => existing.union(df).map_err(datafusion_error)?,
-        });
-    }
-
-    let Some(mut df) = combined else {
-        // An empty group is not an error; there is simply nothing to write.
+    if group.is_empty() {
         return Ok(Written {
             files: Vec::new(),
             rows: 0,
         });
-    };
+    }
+    let ctx = session(memory_budget, tuning.parallelism)?;
+    let mut df = live_rows(&ctx, table, group, tuning).await?;
 
     if let Some(columns) = sort {
         // A global sort across everything this group will write, so each output
@@ -100,7 +87,7 @@ pub(super) async fn rewrite_group(
         // have.
         let exprs: Vec<_> = columns
             .iter()
-            .map(|c| column(None, &c.name).sort(!c.descending, c.nulls_first))
+            .map(|c| column(&c.name).sort(!c.descending, c.nulls_first))
             .collect();
         df = df.sort(exprs).map_err(datafusion_error)?;
     }
@@ -128,65 +115,10 @@ pub(super) async fn rewrite_group(
     Ok(Written { files, rows })
 }
 
-/// Group a file group's tasks by the set of equality deletes applying to them.
-///
-/// Keyed by the sorted delete paths, so two files with the same applicable
-/// deletes are scanned together and files with different ones are kept apart.
-/// In practice a partition has one such set, so this is usually one bucket.
-fn bucket_by_equality_deletes<'a>(
-    group: &[&'a FileScanTask],
-) -> Vec<(Vec<EqualityDelete>, Vec<&'a FileScanTask>)> {
-    let mut buckets: HashMap<Vec<String>, (Vec<EqualityDelete>, Vec<&FileScanTask>)> =
-        HashMap::new();
-
-    for task in group {
-        let mut deletes: Vec<EqualityDelete> = task
-            .deletes()
-            .iter()
-            .filter(|d| d.file_type == DataContentType::EqualityDeletes)
-            .map(|d| EqualityDelete {
-                path: d.file_path.clone(),
-                size: d.file_size_in_bytes,
-                format: d.file_format,
-                key_metadata: d.key_metadata.clone(),
-                equality_ids: d.equality_ids.clone().unwrap_or_default(),
-            })
-            .collect();
-        deletes.sort_by(|a, b| a.path.cmp(&b.path));
-
-        let key: Vec<String> = deletes.iter().map(|d| d.path.clone()).collect();
-        buckets
-            .entry(key)
-            .or_insert_with(|| (deletes, Vec::new()))
-            .1
-            .push(*task);
-    }
-
-    let mut out: Vec<_> = buckets.into_values().collect();
-    // Deterministic order, so a rewrite of an unchanged group produces the same
-    // output file layout twice.
-    out.sort_by(|a, b| {
-        a.0.first()
-            .map(|d| &d.path)
-            .cmp(&b.0.first().map(|d| &d.path))
-    });
-    out
-}
-
-/// One equality delete file and the columns it matches on.
-#[derive(Debug, Clone)]
-struct EqualityDelete {
-    path: String,
-    size: u64,
-    /// As the manifest records it, rather than assumed to be Parquet.
-    format: iceberg::spec::DataFileFormat,
-    key_metadata: Option<Box<[u8]>>,
-    equality_ids: Vec<i32>,
-}
-
-/// The name a `DataFusion` table is registered under.
-const DATA_TABLE: &str = "data";
-const DELETE_TABLE: &str = "eq_deletes";
+/// The sequence number of the file a data row comes from.
+const SEQUENCE: &str = "bergman:sequence";
+/// The highest sequence number of a data file that an equality delete applies to.
+const REACH: &str = "bergman:reach";
 
 /// Refer to a column by its exact name.
 ///
@@ -194,38 +126,31 @@ const DELETE_TABLE: &str = "eq_deletes";
 /// normalizes an unquoted identifier to lower case. Iceberg column names are
 /// case-sensitive and mixed case is ordinary — `customerId`, `eventTime` — so
 /// `col("customerId")` looks for `customerid` and the plan fails to resolve.
-/// Building the `Column` directly skips the parser and keeps the name verbatim.
-fn column(table: Option<&str>, name: &str) -> Expr {
-    match table {
-        Some(table) => Expr::Column(Column::new(Some(table.to_string()), name)),
-        None => Expr::Column(Column::new_unqualified(name)),
-    }
+fn column(name: &str) -> Expr {
+    Expr::Column(Column::new_unqualified(name))
 }
 
-/// One bucket's contribution to the plan: its scan, with its equality deletes
-/// anti-joined away.
-///
-/// `index` disambiguates the registered table names, because every bucket in a
-/// group shares one session.
-async fn bucket_frame(
+/// The group's rows that no delete names, in the table's columns.
+async fn live_rows(
     ctx: &SessionContext,
     table: &Table,
-    tasks: &[&FileScanTask],
-    deletes: &[EqualityDelete],
-    index: usize,
+    group: &[&FileScanTask],
     tuning: Tuning,
-) -> Result<datafusion::prelude::DataFrame> {
+) -> Result<DataFrame> {
+    let deletes = equality_deletes(group)
+        .map_err(|why| Error::refused("compact", table.identifier().to_string(), why))?;
+
     // Positional deletes stay on the task, where upstream turns them into a
-    // Parquet row selection. Equality deletes are stripped, because we are
-    // about to do them properly.
+    // Parquet row selection. Equality deletes are stripped, because the join
+    // applies them.
     //
     // On a v3 table the read also asks for each row's lineage, which upstream's
     // reader supplies physical-value-first and inherits only where the file
-    // holds none. It flows through the anti-join and the sort like any other
+    // holds none. It flows through the join and the sort like any other
     // column and is written back physically (see `super::writer`), which is the
     // only way a row keeps its identity when it moves to another file.
     let lineage = super::writer::lineage_field_ids(table.metadata());
-    let data_tasks: Vec<FileScanTask> = tasks
+    let tasks: Vec<FileScanTask> = group
         .iter()
         .map(|task| {
             let positional = task
@@ -244,36 +169,43 @@ async fn bucket_frame(
         })
         .collect::<Result<_>>()?;
 
-    let data_table = format!("{DATA_TABLE}_{index}");
-    let data = read_tasks(table, data_tasks, tuning)?;
-    let data_schema = data.schema();
-    ctx.register_table(&data_table, streaming_table(data)?)
+    if deletes.is_empty() {
+        let data = read_tasks(table, tasks, None, tuning)?;
+        return ctx
+            .read_table(streaming_table(data)?)
+            .map_err(datafusion_error);
+    }
+
+    let sequences = group
+        .iter()
+        .map(|task| (task.data_file_path().to_string(), sequence(task)))
+        .collect();
+    let data = read_tasks(table, tasks, Some((SEQUENCE, sequences)), tuning)?;
+    let columns: Vec<String> = data
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .filter(|name| name != SEQUENCE)
+        .collect();
+    let mut rows = ctx
+        .read_table(streaming_table(data)?)
         .map_err(datafusion_error)?;
 
-    let mut df = ctx.table(&data_table).await.map_err(datafusion_error)?;
-
-    // One anti-join per distinct set of equality columns.
-    //
-    // The spec allows a table's delete files to match on different columns —
-    // an upstream schema change moves a Flink sink's primary key, and both
-    // generations of delete file stay live until compaction retires them — and
-    // a group can therefore carry more than one set. Anti-joins compose
-    // exactly: a row survives when it matches *none* of them, which is what
-    // chaining `LeftAnti` computes, so no legal table is turned away for a
-    // shape the arithmetic handles.
-    //
-    // `LeftAnti` keeps only the left side's columns and their qualifier, so
-    // each join after the first still addresses `data_table` by name.
-    for (set, (join_columns, deletes)) in equality_delete_sets(table, deletes)?
-        .into_iter()
-        .enumerate()
-    {
-        let delete_table = format!("{DELETE_TABLE}_{index}_{set}");
-        let delete_tasks = delete_scan_tasks(table, &deletes, &join_columns)?;
+    // One join per distinct set of key columns. A table's delete files may match
+    // on different ones: an upstream schema change moves a sink's primary key,
+    // and both generations stay live until a compaction retires them. A row
+    // survives when it matches none of them, which is what chaining computes.
+    for (keys, deletes) in by_key(table, deletes)? {
+        let reaches = deletes
+            .iter()
+            .map(|(delete, reach)| (delete.file_path.clone(), *reach))
+            .collect();
+        let tasks = delete_scan_tasks(table, &deletes, &keys)?;
         // A key that read back as null would match nothing, and every row the
         // delete hides would come back.
-        let (delete_tasks, misread) =
-            super::source::sift(table.file_io(), delete_tasks, tuning.read_concurrency).await?;
+        let (tasks, misread) =
+            super::source::sift(table.file_io(), tasks, tuning.read_concurrency).await?;
         if let Some(why) = misread.first() {
             return Err(Error::refused(
                 "compact",
@@ -281,50 +213,117 @@ async fn bucket_frame(
                 format!("equality delete {why}"),
             ));
         }
-        let delete_rows = read_tasks(table, delete_tasks, tuning)?;
-
-        ctx.register_table(&delete_table, streaming_table(delete_rows)?)
+        let deletes = read_tasks(table, tasks, Some((REACH, reaches)), tuning)?;
+        let deletes = ctx
+            .read_table(streaming_table(deletes)?)
             .map_err(datafusion_error)?;
-        let right = ctx.table(&delete_table).await.map_err(datafusion_error)?;
-
-        // The whole point. `LeftAnti` keeps every data row with no match on the
-        // delete side — a hash anti-join, linear in the two inputs, and
-        // `DataFusion` spills its build side rather than failing.
-        //
-        // Null semantics: Iceberg's equality deletes match nulls, and SQL
-        // equality does not, so the join uses `IS NOT DISTINCT FROM`. Plain
-        // `=` would silently keep every row whose delete key contains a null.
-        //
-        // That operator is also what makes this a *hash* join rather than a
-        // nested loop, which is the entire reason the `DataFusion` dependency
-        // exists — see `the_equality_delete_join_is_a_hash_join` below, which
-        // asserts the resulting physical plan rather than trusting it.
-        let on: Vec<Expr> = join_columns
-            .iter()
-            .map(|name| {
-                binary_expr(
-                    column(Some(data_table.as_str()), name),
-                    Operator::IsNotDistinctFrom,
-                    column(Some(delete_table.as_str()), name),
-                )
-            })
-            .collect();
-
-        df = df
-            .join_on(right, JoinType::LeftAnti, on)
-            .map_err(datafusion_error)?;
+        let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
+        rows = without_deleted(rows, deletes, &names)?;
     }
 
-    // Projected back to exactly the table's columns, in order. The anti-join
-    // does not add columns, but a union needs both sides to agree on shape and
-    // being explicit means a future change to the plan cannot quietly alter
-    // what is written.
-    let projection: Vec<Expr> = data_schema
-        .fields()
-        .iter()
-        .map(|f| column(None, f.name()))
+    rows.select(columns.iter().map(|name| column(name)))
+        .map_err(datafusion_error)
+}
+
+/// The rows of `data` that no row of `deletes` names.
+///
+/// A row is deleted when its `keys` equal those of a delete, **null matching
+/// null** as Iceberg defines it, and its [`SEQUENCE`] is within the delete's
+/// [`REACH`].
+///
+/// The deletes are the build side, which is the one held in memory: `DataFusion`
+/// 54.1 builds from the left input and cannot spill it. A group holds as much
+/// data as `max_group_bytes` allows, and a stream of upserts names the same keys
+/// again and again, so the deletes are reduced to one row per key first.
+fn without_deleted(data: DataFrame, deletes: DataFrame, keys: &[&str]) -> Result<DataFrame> {
+    // Renamed, so that no column of the join has two possible origins.
+    let renamed: Vec<String> = (0..keys.len())
+        .map(|n| format!("bergman:key:{n}"))
         .collect();
-    df.select(projection).map_err(datafusion_error)
+    let deletes = deletes
+        .aggregate(
+            keys.iter().map(|key| column(key)).collect(),
+            vec![max(column(REACH)).alias("bergman:max")],
+        )
+        .and_then(|deletes| {
+            let keys = keys.iter().zip(&renamed);
+            deletes.select(
+                keys.map(|(key, name)| column(key).alias(name))
+                    .chain([column("bergman:max").alias(REACH)]),
+            )
+        })
+        .map_err(datafusion_error)?;
+
+    let (state, data) = data.into_parts();
+    let on = (
+        renamed.iter().map(Column::new_unqualified).collect(),
+        keys.iter()
+            .map(|key| Column::new_unqualified(*key))
+            .collect::<Vec<_>>(),
+    );
+    let plan = LogicalPlanBuilder::from(deletes.into_unoptimized_plan())
+        .join_detailed(
+            data,
+            JoinType::RightAnti,
+            on,
+            Some(column(SEQUENCE).lt_eq(column(REACH))),
+            NullEquality::NullEqualsNull,
+        )
+        .and_then(LogicalPlanBuilder::build)
+        .map_err(datafusion_error)?;
+    Ok(DataFrame::new(state, plan))
+}
+
+/// A data file's sequence number, for comparing it with a delete's reach.
+///
+/// The scan applies every delete to a file that has none, and so does this.
+fn sequence(task: &FileScanTask) -> i64 {
+    task.data_sequence_number().unwrap_or(i64::MIN)
+}
+
+/// The equality deletes of a group, once each, with the reach of each one.
+///
+/// The scan says which deletes apply to a file and not their sequence numbers.
+/// It decided by comparing those, so a delete that applies to one file of a
+/// partition applies to every older one, and the newest file it applies to says
+/// as much as its own number would. That is checked rather than believed: where
+/// the scan disagrees, a row would be lost or come back.
+fn equality_deletes(
+    group: &[&FileScanTask],
+) -> std::result::Result<Vec<(FileScanTaskDeleteFile, i64)>, String> {
+    let equality = |task: &FileScanTask| {
+        task.deletes()
+            .iter()
+            .filter(|d| d.file_type == DataContentType::EqualityDeletes)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // By path, so that a group which has not changed is planned the same twice.
+    let mut deletes: BTreeMap<String, (FileScanTaskDeleteFile, i64)> = BTreeMap::new();
+    for task in group {
+        for delete in equality(task) {
+            deletes
+                .entry(delete.file_path.clone())
+                .and_modify(|(_, reach)| *reach = (*reach).max(sequence(task)))
+                .or_insert((delete, sequence(task)));
+        }
+    }
+    for task in group {
+        let applied = equality(task).len();
+        let within = deletes
+            .values()
+            .filter(|(_, reach)| sequence(task) <= *reach)
+            .count();
+        if applied != within {
+            return Err(format!(
+                "{applied} equality deletes apply to {}, and by their sequence numbers {within} \
+                 should",
+                task.data_file_path()
+            ));
+        }
+    }
+    Ok(deletes.into_values().collect())
 }
 
 /// How much machine one rewrite may use.
@@ -345,8 +344,9 @@ pub(super) struct Tuning {
 /// is as wide as the machine allows.
 ///
 /// Real accounting rather than an estimate from compressed file sizes:
-/// `DataFusion` tracks what its operators actually reserve, and spills the sort
-/// and the join build side when they reach it.
+/// `DataFusion` tracks what its operators actually reserve. The sort and the
+/// reduction of the deletes spill when they reach it. The deletes a join holds
+/// cannot, and a group whose deletes do not fit fails with an error that says so.
 fn session(memory_budget: u64, parallelism: usize) -> Result<SessionContext> {
     use datafusion::execution::disk_manager::DiskManagerBuilder;
     use datafusion::execution::memory_pool::FairSpillPool;
@@ -354,9 +354,8 @@ fn session(memory_budget: u64, parallelism: usize) -> Result<SessionContext> {
     use datafusion::prelude::SessionConfig;
 
     let runtime = RuntimeEnvBuilder::new()
-        // Fair rather than greedy: the sort and the join build side are both
-        // spillable and both want memory, and a greedy pool lets whichever
-        // asks first starve the other.
+        // Fair rather than greedy: a greedy pool lets whichever operator asks
+        // first starve the others.
         .with_memory_pool(Arc::new(FairSpillPool::new(memory_budget as usize)))
         .with_disk_manager_builder(DiskManagerBuilder::default())
         .build_arc()
@@ -402,11 +401,14 @@ pub(super) const PARQUET_FOOTER_HINT: usize = 64 * 1024;
 /// whose columns are in another order, files each value under its neighbour's
 /// name. No Parquet column has `_file`'s run-end-encoded type, so a projection
 /// that contains it never compares as a relabelling and always takes the path
-/// that looks each field id up. The column is constant, costs no I/O, and
-/// [`conform`] drops it.
+/// that looks each field id up. The column is constant and costs no I/O.
+///
+/// `per_file` replaces it by a number of the caller's, under the caller's name,
+/// looked up by the file's path. Without one it is dropped.
 fn read_tasks(
     table: &Table,
     tasks: Vec<FileScanTask>,
+    per_file: Option<(&str, HashMap<String, i64>)>,
     tuning: Tuning,
 ) -> Result<SendableRecordBatchStream> {
     let file_io: FileIO = table.file_io().clone();
@@ -418,10 +420,15 @@ fn read_tasks(
     let first = tasks
         .first()
         .ok_or_else(|| Error::config("a scan needs at least one file"))?;
-    let schema: ArrowSchemaRef = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(&projected_schema(first)?)
-            .map_err(|e| Error::Storage(Box::new(e)))?,
-    );
+    let mut schema = iceberg::arrow::schema_to_arrow_schema(&projected_schema(first)?)
+        .map_err(|e| Error::Storage(Box::new(e)))?;
+    let numbers = per_file.map(|(name, numbers)| {
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(name, DataType::Int64, false)));
+        schema = ArrowSchema::new(fields);
+        Arc::new(numbers)
+    });
+    let schema: ArrowSchemaRef = Arc::new(schema);
 
     let tasks: Vec<FileScanTask> = tasks
         .iter()
@@ -447,8 +454,8 @@ fn read_tasks(
 
     let declared = schema.clone();
     let batches = batches.and_then(move |batch| {
-        let declared = declared.clone();
-        async move { conform(batch, &declared) }
+        let (declared, numbers) = (declared.clone(), numbers.clone());
+        async move { conform(batch, &declared, numbers.as_deref()) }
     });
 
     Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -457,8 +464,8 @@ fn read_tasks(
     )))
 }
 
-/// Bring a batch to exactly the declared schema, dropping the `_file` column
-/// [`read_tasks`] added after it.
+/// Bring a batch to exactly the declared schema, with the `_file` column that
+/// [`read_tasks`] added after it dropped, or replaced by the file's number.
 ///
 /// Upstream's reader is free to encode a column more compactly than its
 /// declared type — an inherited `_last_updated_sequence_number` is one value
@@ -470,21 +477,25 @@ fn read_tasks(
 fn conform(
     batch: datafusion::arrow::array::RecordBatch,
     declared: &ArrowSchemaRef,
+    numbers: Option<&HashMap<String, i64>>,
 ) -> datafusion::error::Result<datafusion::arrow::array::RecordBatch> {
+    let internal = |why: String| Err(datafusion::error::DataFusionError::Internal(why));
+
     // A batch with a different number of columns is a different projection,
     // not a different encoding; pairing its columns with the declared fields
     // by position would write one column's values under another's name.
-    if batch.num_columns() != declared.fields().len() + 1 {
-        return Err(datafusion::error::DataFusionError::Internal(format!(
+    let read = declared.fields().len() - usize::from(numbers.is_some());
+    if batch.num_columns() != read + 1 {
+        return internal(format!(
             "the reader produced {} columns where the scan declared {}",
             batch.num_columns(),
-            declared.fields().len() + 1
-        )));
+            read + 1
+        ));
     }
-    let columns = declared
+    let mut columns = declared
         .fields()
         .iter()
-        .zip(batch.columns())
+        .zip(&batch.columns()[..read])
         .map(|(field, column)| {
             if column.data_type() == field.data_type() {
                 Ok(column.clone())
@@ -493,6 +504,30 @@ fn conform(
             }
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if let Some(numbers) = numbers {
+        let rows = batch.num_rows();
+        let number = if rows == 0 {
+            0
+        } else {
+            // The reader's batches hold rows of one file each.
+            let path_at = |row: usize| {
+                let cell = batch.column(read).slice(row, 1);
+                let cell = datafusion::arrow::compute::cast(&cell, &DataType::Utf8)?;
+                Ok::<_, datafusion::error::DataFusionError>(
+                    cell.as_string::<i32>().value(0).to_string(),
+                )
+            };
+            let path = path_at(0)?;
+            if path_at(rows - 1)? != path {
+                return internal(format!("a batch of {path} holds rows of another file"));
+            }
+            match numbers.get(&path) {
+                Some(number) => *number,
+                None => return internal(format!("{path} was read and never asked for")),
+            }
+        };
+        columns.push(Arc::new(Int64Array::from(vec![number; rows])));
+    }
     Ok(datafusion::arrow::array::RecordBatch::try_new(
         declared.clone(),
         columns,
@@ -526,8 +561,7 @@ fn projected_schema(task: &FileScanTask) -> Result<iceberg::spec::Schema> {
 
 /// Wrap a record-batch stream as a `DataFusion` table.
 ///
-/// Streaming rather than buffered on both sides: the data side is arbitrarily
-/// large by definition, and the delete side is what the join spills.
+/// Streaming rather than buffered: a group is larger than memory by design.
 fn streaming_table(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableProvider>> {
     let schema = stream.schema();
     let partition: Arc<dyn PartitionStream> = Arc::new(OneShotStream {
@@ -585,67 +619,55 @@ impl PartitionStream for OneShotStream {
     }
 }
 
-/// Group equality delete files by the columns they match on.
+/// Equality deletes by the columns they match on, in a deterministic order.
+type Keyed = BTreeMap<Vec<i32>, (Vec<NestedFieldRef>, Vec<(FileScanTaskDeleteFile, i64)>)>;
+
+/// Group equality deletes by the columns they match on.
 ///
-/// A delete file names the *field ids* it matches on, and different files may
-/// name different ones — legally, and for an ordinary reason: an upstream
-/// schema change moves a sink's primary key, and both generations of delete
-/// file stay live until a compaction retires them. Files matching on one set
-/// can share a join; files matching on another need their own.
-///
-/// Returned in a deterministic order (by column names), so a rewrite of an
-/// unchanged group builds the same plan twice.
-///
-/// A delete file whose field ids the *current* schema does not carry is a hard
-/// error rather than a skip. It is unusual — a dropped column with delete files
-/// still live — and the two ways of guessing are both wrong: applying it needs
-/// a column that is gone, and ignoring it silently un-deletes every row it
-/// hides.
+/// A delete file names *field ids*, and is refused unless each is a top-level
+/// column of the current schema. The two other cases have no safe guess. A
+/// column that was dropped cannot be matched on, and ignoring the delete brings
+/// back every row it hides. A field inside a struct shares its name with columns
+/// it has nothing to do with, and matching one of those deletes live rows.
 #[allow(clippy::type_complexity)]
-fn equality_delete_sets(
+fn by_key(
     table: &Table,
-    deletes: &[EqualityDelete],
-) -> Result<Vec<(Vec<String>, Vec<EqualityDelete>)>> {
+    deletes: Vec<(FileScanTaskDeleteFile, i64)>,
+) -> Result<Vec<(Vec<NestedFieldRef>, Vec<(FileScanTaskDeleteFile, i64)>)>> {
     let schema = table.metadata().current_schema();
-    let mut sets: HashMap<Vec<String>, Vec<EqualityDelete>> = HashMap::new();
-
-    for delete in deletes {
-        if delete.equality_ids.is_empty() {
-            return Err(Error::metadata(
+    let mut keyed = Keyed::new();
+    for (delete, reach) in deletes {
+        let refuse = |why: String| {
+            Error::refused(
+                "compact",
                 table.identifier().to_string(),
-                format!(
-                    "equality delete {:?} names no equality field ids; it cannot be applied",
-                    delete.path
-                ),
-            ));
+                format!("equality delete {} {why}", delete.file_path),
+            )
+        };
+        let mut ids = delete.equality_ids.clone().unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Err(refuse("names no field to match on".into()));
         }
-
-        let names: Vec<String> = delete
-            .equality_ids
+        let top_level = schema.as_struct().fields();
+        let fields = ids
             .iter()
-            .map(|id| {
-                schema
-                    .field_by_id(*id)
-                    .map(|f| f.name.clone())
-                    .ok_or_else(|| {
-                        Error::metadata(
-                            table.identifier().to_string(),
-                            format!(
-                                "equality delete {:?} matches on field id {id}, which the \
-                                 current schema does not have",
-                                delete.path
-                            ),
-                        )
-                    })
+            .map(|id| match top_level.iter().find(|field| field.id == *id) {
+                Some(field) => Ok(field.clone()),
+                None => Err(refuse(match schema.name_by_field_id(*id) {
+                    Some(name) => format!("matches on the nested field {name:?}"),
+                    None => format!("matches on field id {id}, which the table no longer has"),
+                })),
             })
             .collect::<Result<_>>()?;
-
-        sets.entry(names).or_default().push(delete.clone());
+        keyed
+            .entry(ids)
+            .or_insert_with(|| (fields, Vec::new()))
+            .1
+            .push((delete, reach));
     }
-
-    let mut out: Vec<(Vec<String>, Vec<EqualityDelete>)> = sets.into_iter().collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    Ok(keyed.into_values().collect())
 }
 
 /// Turn equality delete files into scan tasks that read only their key columns.
@@ -656,58 +678,27 @@ fn equality_delete_sets(
 /// Parquet stream whatever the field says.
 fn delete_scan_tasks(
     table: &Table,
-    deletes: &[EqualityDelete],
-    columns: &[String],
+    deletes: &[(FileScanTaskDeleteFile, i64)],
+    keys: &[NestedFieldRef],
 ) -> Result<Vec<FileScanTask>> {
-    let schema = table.metadata().current_schema();
-
-    // Only the equality columns are read. A delete file may carry the whole
-    // row, and the join needs none of it.
-    let field_ids: Vec<i32> = columns
-        .iter()
-        .map(|name| {
-            schema.field_by_name(name).map(|f| f.id).ok_or_else(|| {
-                Error::metadata(
-                    table.identifier().to_string(),
-                    format!("no column {name:?}"),
-                )
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    // Built rather than projected: upstream's `Schema` has no projection
-    // helper, and the delete files only ever need their key columns.
-    let fields: Vec<iceberg::spec::NestedFieldRef> = field_ids
-        .iter()
-        .map(|id| {
-            schema.field_by_id(*id).cloned().ok_or_else(|| {
-                Error::metadata(
-                    table.identifier().to_string(),
-                    format!("no field with id {id}"),
-                )
-            })
-        })
-        .collect::<Result<_>>()?;
-
     let projected = Arc::new(
         iceberg::spec::Schema::builder()
-            .with_schema_id(schema.schema_id())
-            .with_fields(fields)
+            .with_schema_id(table.metadata().current_schema_id())
+            .with_fields(keys.to_vec())
             .build()
             .map_err(|e| Error::Storage(Box::new(e)))?,
     );
-
     deletes
         .iter()
-        .map(|delete| {
+        .map(|(delete, _)| {
             FileScanTask::builder()
-                .with_file_size_in_bytes(delete.size)
+                .with_file_size_in_bytes(delete.file_size_in_bytes)
                 .with_start(0)
-                .with_length(delete.size)
-                .with_data_file_path(delete.path.clone())
-                .with_data_file_format(delete.format)
+                .with_length(delete.file_size_in_bytes)
+                .with_data_file_path(delete.file_path.clone())
+                .with_data_file_format(delete.file_format)
                 .with_schema(projected.clone())
-                .with_project_field_ids(field_ids.clone())
+                .with_project_field_ids(keys.iter().map(|key| key.id).collect())
                 // A delete file has no deletes of its own, and no partition:
                 // it is read for its key columns only.
                 .with_case_sensitive(true)
@@ -727,28 +718,30 @@ fn datafusion_error(e: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::RecordBatch;
+    use datafusion::arrow::array::{ArrayRef, Int32Array, RecordBatch};
+    use datafusion::datasource::MemTable;
 
     use super::*;
 
-    fn task(path: &str, deletes: Vec<(&str, DataContentType)>) -> FileScanTask {
+    fn task(path: &str, sequence: i64, deletes: &[(&str, DataContentType)]) -> FileScanTask {
         FileScanTask::builder()
             .with_file_size_in_bytes(100)
             .with_start(0)
             .with_length(100)
             .with_record_count(Some(10))
+            .with_data_sequence_number(Some(sequence))
             .with_data_file_path(path.to_string())
             .with_data_file_format(iceberg::spec::DataFileFormat::Parquet)
             .with_schema(iceberg::spec::Schema::builder().build().unwrap().into())
             .with_project_field_ids(vec![])
             .with_deletes(
                 deletes
-                    .into_iter()
-                    .map(|(p, t)| {
-                        iceberg::scan::FileScanTaskDeleteFile::builder()
-                            .with_file_path(p.to_string())
+                    .iter()
+                    .map(|(path, kind)| {
+                        FileScanTaskDeleteFile::builder()
+                            .with_file_path(path.to_string())
                             .with_file_size_in_bytes(1)
-                            .with_file_type(t)
+                            .with_file_type(*kind)
                             .with_file_format(iceberg::spec::DataFileFormat::Parquet)
                             .with_partition_spec_id(0)
                             .with_equality_ids(Some(vec![1]))
@@ -761,443 +754,161 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn files_sharing_a_delete_set_are_scanned_together() {
-        let a = task(
-            "a.parquet",
-            vec![("d1.parquet", DataContentType::EqualityDeletes)],
-        );
-        let b = task(
-            "b.parquet",
-            vec![("d1.parquet", DataContentType::EqualityDeletes)],
-        );
-        let group = [&a, &b];
+    const EQUALITY: DataContentType = DataContentType::EqualityDeletes;
 
-        let buckets = bucket_by_equality_deletes(&group);
-        assert_eq!(buckets.len(), 1);
-        assert_eq!(buckets[0].1.len(), 2);
+    fn reaches(group: &[&FileScanTask]) -> std::result::Result<Vec<(String, i64)>, String> {
+        let deletes = equality_deletes(group)?;
+        Ok(deletes
+            .into_iter()
+            .map(|(delete, reach)| (delete.file_path, reach))
+            .collect())
     }
 
     #[test]
-    fn files_with_different_delete_sets_are_kept_apart() {
-        // The rule the module docs exist for. Upstream has already decided
-        // which deletes apply to which file by sequence number, so anti-joining
-        // `a` against `d2` — which does not apply to it — would remove rows
-        // that are still live. Nothing would fail; the table would just lose
-        // data.
-        let a = task(
-            "a.parquet",
-            vec![("d1.parquet", DataContentType::EqualityDeletes)],
-        );
-        let b = task(
-            "b.parquet",
-            vec![("d2.parquet", DataContentType::EqualityDeletes)],
-        );
-        let group = [&a, &b];
-
-        let buckets = bucket_by_equality_deletes(&group);
-        assert_eq!(buckets.len(), 2);
-        assert!(buckets.iter().all(|(_, tasks)| tasks.len() == 1));
-    }
-
-    #[test]
-    fn positional_deletes_do_not_split_a_group_and_stay_on_the_task() {
-        // A positional delete becomes a Parquet row selection inside the
-        // reader, which never decodes the deleted rows. Pulling it into the
-        // join would be slower and would gain nothing.
-        let a = task(
-            "a.parquet",
-            vec![("p1.parquet", DataContentType::PositionDeletes)],
-        );
-        let b = task(
-            "b.parquet",
-            vec![("p2.parquet", DataContentType::PositionDeletes)],
-        );
-        let group = [&a, &b];
-
-        let buckets = bucket_by_equality_deletes(&group);
+    fn each_delete_is_read_once_and_reaches_the_newest_file_it_applies_to() {
+        // A stream that writes and deletes in turn: d2 at 2, d4 at 4.
+        let a = task("a", 1, &[("d2", EQUALITY), ("d4", EQUALITY)]);
+        let b = task("b", 3, &[("d4", EQUALITY)]);
+        let c = task("c", 5, &[("p", DataContentType::PositionDeletes)]);
         assert_eq!(
-            buckets.len(),
-            1,
-            "positional deletes must not fragment a group"
+            reaches(&[&a, &b, &c]),
+            Ok(vec![("d2".into(), 1), ("d4".into(), 3)])
         );
-        assert!(buckets[0].0.is_empty(), "no equality deletes to join");
+        assert_eq!(reaches(&[&c]), Ok(vec![]));
     }
 
     #[test]
-    fn a_group_with_no_deletes_is_one_bucket_with_no_join() {
-        let a = task("a.parquet", vec![]);
-        let b = task("b.parquet", vec![]);
-        let group = [&a, &b];
-
-        let buckets = bucket_by_equality_deletes(&group);
-        assert_eq!(buckets.len(), 1);
-        assert!(buckets[0].0.is_empty());
+    fn a_scan_that_contradicts_the_sequence_numbers_is_refused() {
+        // `d` applies to the newer file, so it has to apply to the older one.
+        let old = task("old", 1, &[]);
+        let new = task("new", 3, &[("d", EQUALITY)]);
+        assert!(reaches(&[&old, &new]).is_err());
     }
 
-    #[test]
-    fn delete_sets_are_compared_regardless_of_order() {
-        let a = task(
-            "a.parquet",
-            vec![
-                ("d1.parquet", DataContentType::EqualityDeletes),
-                ("d2.parquet", DataContentType::EqualityDeletes),
-            ],
-        );
-        let b = task(
-            "b.parquet",
-            vec![
-                ("d2.parquet", DataContentType::EqualityDeletes),
-                ("d1.parquet", DataContentType::EqualityDeletes),
-            ],
-        );
-        let group = [&a, &b];
-
-        assert_eq!(bucket_by_equality_deletes(&group).len(), 1);
+    /// Two nullable integer columns and the number each side carries.
+    fn table(name: &str, rows: &[(Option<i32>, Option<i32>, i64)]) -> Arc<MemTable> {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("customerId", DataType::Int32, true),
+            Field::new("region", DataType::Int32, true),
+            Field::new(name, DataType::Int64, false),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(rows.iter().map(|r| r.0).collect::<Int32Array>()),
+            Arc::new(rows.iter().map(|r| r.1).collect::<Int32Array>()),
+            Arc::new(rows.iter().map(|r| r.2).collect::<Int64Array>()),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())
     }
 
-    /// The anti-join, exercised on its own against in-memory tables.
-    ///
-    /// The Iceberg-specific hazard here is null semantics: an equality delete
-    /// naming `NULL` deletes rows whose value *is* null, while SQL `=` never
-    /// matches null against null. A join written with `=` would therefore keep
-    /// every row whose key is null — silently, and forever.
-    async fn anti_join(data: Vec<Option<i32>>, deletes: Vec<Option<i32>>) -> Vec<Option<i32>> {
-        use datafusion::arrow::array::Int32Array;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::datasource::MemTable;
+    type Rows<'a> = &'a [(Option<i32>, Option<i32>, i64)];
 
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
-        let table = |rows: Vec<Option<i32>>| {
-            let batch =
-                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(rows))])
-                    .unwrap();
-            Arc::new(MemTable::try_new(schema.clone(), vec![vec![batch]]).unwrap())
-        };
-
-        let ctx = SessionContext::new();
-        ctx.register_table(DATA_TABLE, table(data)).unwrap();
-        ctx.register_table(DELETE_TABLE, table(deletes)).unwrap();
-
-        let left = ctx.table(DATA_TABLE).await.unwrap();
-        let right = ctx.table(DELETE_TABLE).await.unwrap();
-
-        let on = vec![binary_expr(
-            column(Some(DATA_TABLE), "id"),
-            Operator::IsNotDistinctFrom,
-            column(Some(DELETE_TABLE), "id"),
-        )];
-
-        let batches = left
-            .join_on(right, JoinType::LeftAnti, on)
-            .unwrap()
-            .sort(vec![column(None, "id").sort(true, true)])
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-
-        batches
-            .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap()
-                    .iter()
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    /// Build the physical plan for an anti-join on `columns`, and describe it.
-    ///
-    /// The shape of this plan is the reason `DataFusion` is a dependency at all,
-    /// so it is asserted rather than assumed — see the test below.
-    async fn anti_join_plan(columns: &[&str], parallelism: usize) -> String {
-        use datafusion::arrow::array::Int32Array;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::datasource::MemTable;
-        use datafusion::physical_plan::displayable;
-
-        let schema = Arc::new(Schema::new(
-            columns
-                .iter()
-                .map(|name| Field::new(*name, DataType::Int32, true))
-                .collect::<Vec<_>>(),
-        ));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            columns
-                .iter()
-                .map(|_| Arc::new(Int32Array::from(vec![1, 2])) as _)
-                .collect(),
-        )
-        .unwrap();
-        let table =
-            || Arc::new(MemTable::try_new(schema.clone(), vec![vec![batch.clone()]]).unwrap());
-
-        // Bergman's **own** session, not a default one. The property under test
-        // is a property of the plan this crate builds, and a default context
-        // shares neither its memory pool nor its `target_partitions` — so a
-        // change to `session` could turn the join into a nested loop with this
-        // test still passing.
+    /// The production join in the production session: a default one shares
+    /// neither the memory pool nor the width.
+    fn joined(data: Rows, deletes: &[(&[&str], Rows)], parallelism: usize) -> DataFrame {
         let ctx = session(64 * 1024 * 1024, parallelism).unwrap();
-        ctx.register_table("data_0", table()).unwrap();
-        ctx.register_table("eq_deletes_0", table()).unwrap();
+        let mut rows = ctx.read_table(table(SEQUENCE, data)).unwrap();
+        for (keys, deletes) in deletes {
+            let deletes = ctx.read_table(table(REACH, deletes)).unwrap();
+            rows = without_deleted(rows, deletes, keys).unwrap();
+        }
+        rows
+    }
 
-        let on: Vec<Expr> = columns
-            .iter()
-            .map(|name| {
-                binary_expr(
-                    column(Some("data_0"), name),
-                    Operator::IsNotDistinctFrom,
-                    column(Some("eq_deletes_0"), name),
-                )
-            })
-            .collect();
-
-        let plan = ctx
-            .table("data_0")
-            .await
+    async fn left(data: Rows<'_>, deletes: &[(&[&str], Rows<'_>)]) -> Vec<Option<i32>> {
+        let batches = joined(data, deletes, 2)
+            .sort(vec![column("customerId").sort(true, true)])
             .unwrap()
-            .join_on(
-                ctx.table("eq_deletes_0").await.unwrap(),
-                JoinType::LeftAnti,
-                on,
-            )
-            .unwrap()
-            .create_physical_plan()
+            .collect()
             .await
             .unwrap();
+        let ids = |b: &RecordBatch| {
+            let ids = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+            ids.iter().collect::<Vec<_>>()
+        };
+        batches.iter().flat_map(ids).collect()
+    }
 
-        displayable(plan.as_ref()).indent(false).to_string()
+    fn ids(ids: &[Option<i32>]) -> Vec<(Option<i32>, Option<i32>, i64)> {
+        ids.iter().map(|id| (*id, None, 1)).collect()
     }
 
     #[tokio::test]
-    async fn the_equality_delete_join_is_a_hash_join() {
-        // `DataFusion` is a dependency for one reason: a hash anti-join costs
-        // `data rows + delete rows`, where upstream's predicate tree costs their
-        // product.
-        //
-        // `join_on` puts every expression in the join *filter*, and the optimizer
-        // rule `ExtractEquijoinPredicate` turns `IS NOT DISTINCT FROM` back into
-        // keys — but only when there is no other equijoin predicate. A plan that
-        // grew an ordinary `=`, or a release that tightened that guard, would fall
-        // back to `NestedLoopJoinExec` with no error. So the physical plan is
-        // asserted, on one column and on several, at both widths: widening the
-        // plan is what puts `RepartitionExec` between the scan and the join.
-        for parallelism in [1usize, 4] {
-            for columns in [&["id"][..], &["id", "region"][..]] {
-                let plan = anti_join_plan(columns, parallelism).await;
-                assert!(
-                    plan.contains("HashJoinExec"),
-                    "the anti-join must be a hash join, got:\n{plan}"
-                );
-                assert!(
-                    !plan.contains("NestedLoopJoinExec"),
-                    "a nested-loop join is quadratic in the delete count:\n{plan}"
-                );
-                // And it must still be null-safe. Nulls-equal is what makes an
-                // Iceberg equality delete naming NULL remove rows whose value is
-                // null; a hash join that lost it would be fast and wrong, and the
-                // rows it failed to delete would stay visible forever.
-                assert!(
-                    plan.contains("NullsEqual: true"),
-                    "the join must keep Iceberg's null-matching semantics:\n{plan}"
-                );
-                // Every column must become a join key. One left behind in the
-                // filter is one the hash table does not probe on, which is a
-                // slower plan reached silently.
-                for name in columns {
-                    assert!(
-                        plan.contains(&format!("{name}@")),
-                        "{name} is not a join key:\n{plan}"
-                    );
-                }
-            }
+    async fn exactly_the_named_keys_are_removed_and_null_matches_null() {
+        let (one, two, three) = (Some(1), Some(2), Some(3));
+        let data = [None, one, two, three];
+        for (deletes, expected) in [
+            (vec![], vec![None, one, two, three]),
+            (vec![Some(9)], vec![None, one, two, three]),
+            (vec![two], vec![None, one, three]),
+            // SQL's `=` never matches a null, and would keep the row for ever.
+            (vec![None], vec![one, two, three]),
+            // The same key again, as every update of a row writes it.
+            (vec![one, one, three, one], vec![None, two]),
+        ] {
+            let found = left(&ids(&data), &[(&["customerId"], &ids(&deletes))]).await;
+            assert_eq!(found, expected, "deleting {deletes:?}");
         }
     }
 
     #[tokio::test]
-    async fn the_anti_join_removes_exactly_the_deleted_keys() {
-        let surviving = anti_join(
-            vec![Some(1), Some(2), Some(3), Some(4)],
-            vec![Some(2), Some(4)],
+    async fn a_row_written_after_the_delete_survives_it() {
+        // Key 7 deleted twice, reaching 1 and 3, and written again at 5.
+        let data = [
+            (Some(7), Some(1), 1),
+            (Some(7), Some(3), 3),
+            (Some(7), Some(5), 5),
+            (Some(8), None, 1),
+        ];
+        let deletes = [(Some(7), None, 3), (Some(7), None, 1)];
+        let found = left(&data, &[(&["customerId"], &deletes)]).await;
+        assert_eq!(found, [Some(7), Some(8)]);
+    }
+
+    #[tokio::test]
+    async fn a_row_goes_when_any_set_of_keys_names_it() {
+        let data: Vec<_> = (1..5).map(|n| (Some(n), Some(n * 10), 1)).collect();
+        let by_id: Rows = &[(Some(2), Some(0), 1)];
+        let by_region: Rows = &[(Some(0), Some(30), 1)];
+        let by_both: Rows = &[(Some(1), Some(10), 1), (Some(4), Some(10), 1)];
+        let found = left(
+            &data,
+            &[
+                (&["customerId"], by_id),
+                (&["region"], by_region),
+                (&["customerId", "region"], by_both),
+            ],
         )
         .await;
-        assert_eq!(surviving, vec![Some(1), Some(3)]);
+        assert_eq!(found, [Some(4)]);
     }
 
+    /// What `DataFusion` is a dependency for: a hash join costs data rows plus
+    /// delete rows, where upstream's predicate costs their product. Which input
+    /// it builds from decides whether a large group fits in memory. Neither is
+    /// visible in a result.
     #[tokio::test]
-    async fn a_null_delete_key_deletes_null_rows() {
-        // Iceberg's equality deletes match nulls. Plain SQL `=` does not, so a
-        // join written with `=` would keep this row — and keep it forever,
-        // with nothing failing.
-        let surviving = anti_join(vec![Some(1), None, Some(3)], vec![None]).await;
-        assert_eq!(surviving, vec![Some(1), Some(3)]);
-    }
+    async fn the_equality_delete_join_hashes_the_deletes() {
+        use datafusion::physical_plan::displayable;
 
-    #[tokio::test]
-    async fn a_null_row_survives_when_no_delete_names_null() {
-        // The other direction of the same rule: null-safe equality must not
-        // make nulls match *everything*.
-        let surviving = anti_join(vec![Some(1), None, Some(3)], vec![Some(1)]).await;
-        assert_eq!(surviving, vec![None, Some(3)]);
-    }
-
-    #[tokio::test]
-    async fn chained_anti_joins_remove_the_union_of_what_each_names() {
-        // Why more than one equality-column set is a loop rather than a
-        // refusal. An upstream schema change moves a sink's primary key, and
-        // both generations of delete file stay live until compaction retires
-        // them — so one group legitimately carries deletes matching on
-        // different columns. Anti-joins compose: a row survives when it matches
-        // *none* of them, which is exactly what chaining computes.
-        use datafusion::arrow::array::Int32Array;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::datasource::MemTable;
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("region", DataType::Int32, true),
-        ]));
-        let rows = |ids: Vec<i32>, regions: Vec<i32>| {
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(Int32Array::from(ids)),
-                    Arc::new(Int32Array::from(regions)),
-                ],
-            )
-            .unwrap();
-            Arc::new(MemTable::try_new(schema.clone(), vec![vec![batch]]).unwrap())
-        };
-
-        let ctx = SessionContext::new();
-        // Four rows; one delete set names id=2, the other names region=30.
-        ctx.register_table("data_0", rows(vec![1, 2, 3, 4], vec![10, 20, 30, 40]))
-            .unwrap();
-        ctx.register_table("eq_deletes_0_0", rows(vec![2], vec![0]))
-            .unwrap();
-        ctx.register_table("eq_deletes_0_1", rows(vec![0], vec![30]))
-            .unwrap();
-
-        let anti = |df: datafusion::prelude::DataFrame, right: &str, on_column: &str| {
-            let ctx = &ctx;
-            let right = right.to_string();
-            let on_column = on_column.to_string();
-            async move {
-                let other = ctx.table(&right).await.unwrap();
-                df.join_on(
-                    other,
-                    JoinType::LeftAnti,
-                    vec![binary_expr(
-                        column(Some("data_0"), &on_column),
-                        Operator::IsNotDistinctFrom,
-                        column(Some(right.as_str()), &on_column),
-                    )],
-                )
-                .unwrap()
+        for parallelism in [1, 4] {
+            for keys in [&["customerId"][..], &["customerId", "region"][..]] {
+                let rows = ids(&[Some(1), Some(2)]);
+                let plan = joined(&rows, &[(keys, &rows)], parallelism)
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                let plan = displayable(plan.as_ref()).indent(false).to_string();
+                let join = plan.lines().find(|line| line.contains("Join")).unwrap();
+                assert!(join.contains("HashJoinExec"), "{plan}");
+                // The build side is the left one, and the deletes are on it.
+                assert!(join.contains("join_type=RightAnti"), "{plan}");
+                assert!(join.contains("NullsEqual: true"), "{plan}");
+                for (n, key) in keys.iter().enumerate() {
+                    assert!(join.contains(&format!("(bergman:key:{n}@")), "{plan}");
+                    assert!(join.contains(&format!(" {key}@")), "{plan}");
+                }
             }
-        };
-
-        let df = ctx.table("data_0").await.unwrap();
-        let df = anti(df, "eq_deletes_0_0", "id").await;
-        let df = anti(df, "eq_deletes_0_1", "region").await;
-
-        let surviving: Vec<i32> = df
-            .sort(vec![column(None, "id").sort(true, true)])
-            .unwrap()
-            .collect()
-            .await
-            .unwrap()
-            .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        assert_eq!(surviving, vec![1, 4], "both delete sets must apply");
-    }
-
-    #[tokio::test]
-    async fn deleting_nothing_keeps_everything() {
-        let surviving = anti_join(vec![Some(1), Some(2)], vec![]).await;
-        assert_eq!(surviving, vec![Some(1), Some(2)]);
-    }
-
-    #[tokio::test]
-    async fn a_delete_key_matching_no_row_removes_nothing() {
-        let surviving = anti_join(vec![Some(1), Some(2)], vec![Some(9)]).await;
-        assert_eq!(surviving, vec![Some(1), Some(2)]);
-    }
-
-    #[tokio::test]
-    async fn a_mixed_case_column_resolves() {
-        // `datafusion::prelude::col` parses its argument as SQL and normalizes
-        // an unquoted identifier to lower case. Iceberg names are
-        // case-sensitive and `customerId` is ordinary, so using `col` here
-        // makes the plan fail to resolve on any such table — and the tables
-        // that hit it are a large fraction of real ones.
-        use datafusion::arrow::array::{Int32Array, RecordBatch};
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::datasource::MemTable;
-
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "customerId",
-            DataType::Int32,
-            true,
-        )]));
-        let batch =
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
-                .unwrap();
-
-        let ctx = SessionContext::new();
-        ctx.register_table(
-            "data_0",
-            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
-        )
-        .unwrap();
-
-        let rows: usize = ctx
-            .table("data_0")
-            .await
-            .unwrap()
-            .select(vec![column(None, "customerId")])
-            .expect("a mixed-case column must resolve")
-            .sort(vec![column(None, "customerId").sort(true, true)])
-            .expect("and must be sortable")
-            .collect()
-            .await
-            .unwrap()
-            .iter()
-            .map(|b| b.num_rows())
-            .sum();
-
-        assert_eq!(rows, 2);
-    }
-
-    #[tokio::test]
-    async fn a_qualified_mixed_case_column_resolves() {
-        // The join side of the same hazard: the anti-join qualifies both
-        // columns with their table name.
-        let expr = column(Some("data_0"), "customerId");
-        match expr {
-            Expr::Column(c) => {
-                assert_eq!(c.name, "customerId", "the name must survive verbatim");
-                assert_eq!(
-                    c.relation.map(|r| r.to_string()),
-                    Some("data_0".to_string())
-                );
-            }
-            other => panic!("expected a column, got {other:?}"),
         }
     }
 }

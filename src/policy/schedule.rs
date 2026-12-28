@@ -21,10 +21,14 @@ pub fn parse(expression: &str) -> Result<cron::Schedule> {
              such as \"0 */2 * * *\" (min hour day month weekday)."
         ))
     };
-    normalize(expression)
+    let schedule = normalize(expression)
         .map_err(invalid)?
         .parse::<cron::Schedule>()
-        .map_err(|e| invalid(e.to_string()))
+        .map_err(|e| invalid(e.to_string()))?;
+    if schedule.upcoming(chrono::Utc).next().is_none() {
+        return Err(invalid("it never occurs".into()));
+    }
+    Ok(schedule)
 }
 
 /// Rewrite an expression into the `cron` crate's dialect.
@@ -130,6 +134,15 @@ mod tests {
         // the field or defaulting it to `*` would mean — that would fire sixty
         // times an hour instead of once.
         assert_eq!(normalize("0 */2 * * *").unwrap(), "0 0 */2 * * *");
+    }
+
+    #[test]
+    fn a_schedule_that_never_occurs_is_refused() {
+        // The 30th of February. A rule following it would never be evaluated,
+        // and nothing would say so.
+        let err = parse("0 0 30 2 *").unwrap_err();
+        assert!(err.to_string().contains("never occurs"), "{err}");
+        assert!(parse("0 0 29 2 *").is_ok(), "leap years come");
     }
 
     #[test]

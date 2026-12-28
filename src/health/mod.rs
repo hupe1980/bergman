@@ -89,6 +89,44 @@ pub struct TableHealth {
     /// [`gc_disabled_reason`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gc_disabled: Option<String>,
+    /// Why expiring this table's snapshots could take one that a tag names, if
+    /// it could. See [`hidden_refs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_refs: Option<String>,
+}
+
+/// Why expiration would not see this table's branches and tags, if it would not.
+///
+/// `iceberg` 0.11.0 drops the references of a format v1 table when it loads one
+/// and puts a bare `main` in their place. Expiration would then take a snapshot
+/// that a tag names, or ignore the retention configured on a branch, so it is
+/// refused for a v1 table that has either. A v1 table with nothing but a bare
+/// `main` loses nothing and is expired.
+pub async fn hidden_refs(table: &iceberg::table::Table) -> Option<String> {
+    use iceberg::spec::{FormatVersion, MAIN_BRANCH, SnapshotRetention};
+
+    if table.metadata().format_version() != FormatVersion::V1 {
+        return None;
+    }
+    let refs = match crate::catalog::read::refs(table).await {
+        Ok(refs) => refs,
+        Err(e) => return Some(e.to_string()),
+    };
+    let bare = SnapshotRetention::Branch {
+        min_snapshots_to_keep: None,
+        max_snapshot_age_ms: None,
+        max_ref_age_ms: None,
+    };
+    refs.iter()
+        .filter(|(name, reference)| *name != MAIN_BRANCH || reference.retention != bare)
+        .map(|(name, _)| name.as_str())
+        .min()
+        .map(|name| {
+            format!(
+                "the table is format v1 and has a reference expiration would not honour \
+                 ({name:?}); upgrading the table to format v2 makes it visible"
+            )
+        })
 }
 
 /// Why this table's partition values cannot be read back, if they cannot.
@@ -222,17 +260,12 @@ pub struct SnapshotHealth {
     /// Age of the oldest retained snapshot.
     #[serde(with = "humantime_serde::option")]
     pub oldest_age: Option<Duration>,
-    /// Whether the table carries a `main` branch reference.
+    /// How many branches and tags the table has, `main` included.
     ///
-    /// A *count* of branches and tags belongs here — each carries its own
-    /// retention, and a snapshot reachable from any retained ref never expires
-    /// however old it is, which is the usual answer to "why did nothing
-    /// expire?". Upstream makes that uncountable: `TableMetadata::refs` is
-    /// `pub(crate)`, the only accessor is `snapshot_for_ref(name)` which
-    /// requires knowing the name, and the type derives `Deserialize` but not
-    /// `Serialize`, so there is no way round it either. So this reports the one
-    /// ref that can be asked for by name.
-    pub has_main_branch: bool,
+    /// Each carries its own retention, and a snapshot one of them reaches never
+    /// expires however old it is, which is the usual answer to "why did nothing
+    /// expire?".
+    pub refs: usize,
     /// How many entries the metadata log holds (previous `metadata.json`
     /// files), which grows on every commit and is cleaned separately.
     pub metadata_log_count: usize,

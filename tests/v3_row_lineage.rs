@@ -217,10 +217,9 @@ async fn compaction_keeps_the_rows_and_their_values() {
 
 /// Offer one added file to the snapshot producer, as an embedder could.
 async fn offer(fixture: &TestTable, file: iceberg::spec::DataFile) -> bergman::Result<()> {
-    use bergman::commit::{BranchRetention, RewriteFiles, SnapshotProducer};
+    use bergman::commit::{RewriteFiles, SnapshotProducer};
     let table = fixture.table();
-    let retention = BranchRetention::load(&table).await?;
-    SnapshotProducer::new(&table, retention)
+    SnapshotProducer::new(&table, 8)
         .rewrite_files(&RewriteFiles {
             removed: Vec::new(),
             added: vec![file],
@@ -331,4 +330,36 @@ async fn the_producer_refuses_an_encrypted_table_by_name() {
     let file = fixture.write_data_file(&[(1, "a")]).await.unwrap();
     let err = offer(&fixture, file).await.expect_err("refused");
     assert!(err.to_string().contains("encryption.key-id"), "{err}");
+}
+
+/// The producer knows from a file's value counts that it carries lineage, and
+/// this table's owner asked for no counts.
+#[tokio::test]
+async fn a_table_that_keeps_no_metrics_is_still_compacted() {
+    let fixture = TestTable::with_schema(
+        TestTable::with_format(FormatVersion::V3)
+            .unwrap()
+            .table()
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .clone(),
+        FormatVersion::V3,
+        &[("write.metadata.metrics.default", "none")],
+    )
+    .unwrap();
+    for id in 0..3 {
+        let file = fixture.write_data_file(&[(id, "a")]).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+    }
+    let mut before = read_lineage(&fixture.table()).await.unwrap();
+    let result = compact_all(&fixture).await;
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    let mut after = read_lineage(&fixture.table()).await.unwrap();
+    before.sort();
+    after.sort();
+    assert_eq!(before, after);
 }

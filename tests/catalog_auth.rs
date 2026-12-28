@@ -21,6 +21,8 @@ use bergman::catalog::{CatalogConfig, CatalogKind};
 struct Seen {
     /// Token exchanges, in order.
     exchanges: usize,
+    /// The catalog's own header on each token exchange, where it was sent.
+    exchanged_with: Vec<Option<String>>,
     /// `(path, Authorization header)` for every request that was not an exchange.
     requests: Vec<(String, Option<String>)>,
 }
@@ -80,6 +82,8 @@ async fn fake_catalog(expires_in: u64) -> (String, Arc<Mutex<Seen>>) {
                 let payload = if path.starts_with("/v1/oauth/tokens") {
                     let mut seen = state.lock().unwrap();
                     seen.exchanges += 1;
+                    seen.exchanged_with
+                        .push(headers.get("x-catalog-key").cloned());
                     format!(
                         r#"{{"access_token":"token-{}","token_type":"bearer","expires_in":{expires_in}}}"#,
                         seen.exchanges
@@ -207,4 +211,28 @@ async fn no_credential_sends_no_authorization_header() {
         seen.requests.iter().all(|(_, auth)| auth.is_none()),
         "{seen:?}"
     );
+}
+
+/// `header.*` is for the catalog, and often a key to it. The server that issues
+/// tokens gets it only when it is the catalog.
+#[tokio::test]
+async fn an_identity_provider_elsewhere_gets_none_of_the_catalogs_headers() {
+    for elsewhere in [false, true] {
+        let (catalog, at_catalog) = fake_catalog(3600).await;
+        let (provider, at_provider) = fake_catalog(3600).await;
+        let mut config = config(&catalog);
+        let properties = &mut config.properties;
+        properties.insert("header.X-Catalog-Key".into(), "s3cret".into());
+        if elsewhere {
+            properties.insert(
+                "oauth2-server-uri".into(),
+                format!("{provider}/v1/oauth/tokens"),
+            );
+        }
+        config.connect().await.expect("connects");
+
+        let issuer = if elsewhere { at_provider } else { at_catalog };
+        let expected = (!elsewhere).then(|| "s3cret".to_string());
+        assert_eq!(issuer.lock().unwrap().exchanged_with, [expected]);
+    }
 }

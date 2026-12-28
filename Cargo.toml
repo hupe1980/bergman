@@ -1,15 +1,16 @@
 [package]
 name = "bergman"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["hupe1980"]
-description = "A Rust-native maintenance engine for Apache Iceberg — policy-driven compaction, snapshot expiration, and orphan cleanup with no JVM"
+description = "Apache Iceberg table maintenance without Spark or a JVM: compaction, snapshot expiration, manifest rewriting and orphan-file removal"
 readme = "README.md"
-keywords = ["bergman", "iceberg", "maintenance", "compaction", "lakehouse"]
+keywords = ["iceberg", "apache-iceberg", "compaction", "lakehouse", "maintenance"]
 categories = ["database", "command-line-utilities"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/hupe1980/bergman"
 homepage = "https://hupe1980.github.io/bergman/"
+exclude = ["/.github", "/site", "/AGENTS.md", "/Dockerfile", "/.dockerignore"]
 
 # The floor `iceberg` 0.11.0 declares; `just msrv` checks it.
 rust-version = "1.95"
@@ -21,7 +22,7 @@ default = ["cli", "catalog-rest", "compaction", "storage-all", "metrics"]
 
 # The only operation that reads and writes data. DataFusion applies equality
 # deletes as a hash anti-join; without the feature there is no compaction.
-compaction = ["dep:datafusion"]
+compaction = ["dep:arrow", "dep:datafusion"]
 
 # The binary, terminal output and process concerns (logging, signals) the
 # library leaves to its host.
@@ -43,7 +44,8 @@ storage-gcs = ["iceberg-storage-opendal/opendal-gcs", "opendal/services-gcs"]
 storage-azure = ["iceberg-storage-opendal/opendal-azdls", "opendal/services-azdls"]
 storage-all = ["storage-s3", "storage-gcs", "storage-azure"]
 
-# Prometheus metrics, and the `/metrics`, `/health` and `/events` endpoint.
+# Prometheus metrics, and the `/metrics`, `/health`, `/status` and `/events`
+# endpoints.
 metrics = ["dep:prometheus-client", "dep:axum"]
 
 [[bin]]
@@ -87,8 +89,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 
 # Version-matched to `iceberg` so the tree holds one arrow and one parquet.
-arrow = { version = "58", default-features = false }
-
+arrow = { version = "58", default-features = false, optional = true }
 parquet = "58"
 
 # Equality-delete anti-join and spilling sort (feature `compaction`).
@@ -97,6 +98,8 @@ datafusion = { version = "54", optional = true }
 # TOML configuration; JSON for audit records and `--format json`.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Format v1 metadata documents may be gzipped, and are read whole for their refs.
+flate2 = "1"
 toml = "1"
 
 # Table patterns, compiled once.

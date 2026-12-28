@@ -384,11 +384,13 @@ fn classify(status: StatusCode, ident: &TableIdent, detail: String) -> Error {
             ident.to_string(),
             format!("the catalog refused the commit ({status}): {detail}"),
         ),
-        // The REST specification gives these three to a commit whose state is
-        // unknown: a gateway gave up waiting, or the server failed after
-        // starting.
+        // A gateway gave up waiting, or the server failed after starting: the
+        // commit's state is unknown. A 503 that outlasted its retries is one of
+        // these too, because a proxy also answers it for a server that went away
+        // half-way.
         StatusCode::INTERNAL_SERVER_ERROR
         | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
         | StatusCode::GATEWAY_TIMEOUT => Error::CommitUnknown {
             table: ident.to_string(),
             detail: format!("the catalog answered {status}: {detail}"),
@@ -401,8 +403,9 @@ fn classify(status: StatusCode, ident: &TableIdent, detail: String) -> Error {
 
 /// Whether a status means "come back later" rather than "no", or "I don't know".
 ///
-/// Not 502 or 504: behind those the commit may have been applied, and sending
-/// it again would lose to itself.
+/// Not 502 or 504: behind those the commit has probably been started. A 503 can
+/// hide an applied commit as well, and sending that again loses to itself, which
+/// `crate::ops::commit` recognizes.
 fn is_throttle(status: StatusCode) -> bool {
     matches!(
         status,

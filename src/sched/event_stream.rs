@@ -5,45 +5,45 @@
 //! [`Events::notify`] — a subscriber you write, a bridge, or the binary's own
 //! `CloudEvents` endpoint. Bergman owns the trigger and the debounce.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
 use crate::policy::TableRef;
 
-/// How many pending notifications are held before senders are told to drop
-/// them.
+/// How many distinct tables may wait at once.
 ///
-/// A busy streaming table can commit far faster than a maintenance cycle runs,
-/// and the *n*-th notification for one table says nothing the first did not.
-/// Dropping is therefore correct rather than merely acceptable: the debounce
-/// would have collapsed them anyway.
-const CHANNEL_DEPTH: usize = 1024;
+/// Only a bound on memory. Repeated notifications for one table take one place,
+/// so a busy table cannot crowd out the others.
+const MAX_PENDING: usize = 10_000;
+
+/// The tables waiting for a cycle, shared by every sender and the stream.
+type Pending = Arc<Mutex<BTreeSet<TableRef>>>;
+
+fn lock(pending: &Pending) -> MutexGuard<'_, BTreeSet<TableRef>> {
+    pending.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Sends table-changed notifications to a daemon.
 ///
 /// Cloneable and cheap; hand one to every subscriber you run.
 #[derive(Debug, Clone)]
 pub struct Events {
-    tx: mpsc::Sender<TableRef>,
+    pending: Pending,
+    wake: mpsc::Sender<()>,
 }
 
 /// Receives them.
-///
-/// The debounce window's state lives on the stream rather than inside
-/// [`EventStream::next_batch`], which is what makes that method **cancel-safe**.
-/// The daemon awaits it inside a `select!` against a timer, so the future is
-/// dropped whenever the timer wins — and a window whose collected tables lived
-/// in a local would lose every one of them, silently, exactly when a burst of
-/// commits coincided with a scheduled cycle.
 #[derive(Debug)]
 pub struct EventStream {
-    rx: mpsc::Receiver<TableRef>,
+    pending: Pending,
+    wake: mpsc::Receiver<()>,
     debounce: Duration,
-    /// Tables collected in the window that is currently open.
-    pending: std::collections::HashSet<TableRef>,
-    /// When that window closes. `None` when no window is open.
+    /// When the open debounce window closes. `None` when none is open. On the
+    /// stream rather than in [`EventStream::next_batch`], so that a cancelled
+    /// wait resumes the window instead of starting another.
     closes_at: Option<tokio::time::Instant>,
 }
 
@@ -54,13 +54,18 @@ pub struct EventStream {
 /// and a cycle per commit would be maintenance thrashing rather than
 /// maintenance.
 pub fn channel(debounce: Duration) -> (Events, EventStream) {
-    let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
+    let pending = Pending::default();
+    // One slot: a wake-up already waiting says everything a second one would.
+    let (tx, rx) = mpsc::channel(1);
     (
-        Events { tx },
+        Events {
+            pending: Arc::clone(&pending),
+            wake: tx,
+        },
         EventStream {
-            rx,
+            pending,
+            wake: rx,
             debounce,
-            pending: HashSet::new(),
             closes_at: None,
         },
     )
@@ -69,71 +74,53 @@ pub fn channel(debounce: Duration) -> (Events, EventStream) {
 impl Events {
     /// Note that a table changed.
     ///
-    /// Never blocks and never fails: a full queue means a cycle is already
-    /// pending for more tables than it can be told about, and the notification
-    /// is redundant. Returns whether it was accepted, for callers that want to
-    /// count drops.
+    /// Never blocks. Returns whether a cycle will look at the table because of
+    /// this: `false` when the daemon has stopped, or when more tables are
+    /// waiting than are kept.
     pub fn notify(&self, table: TableRef) -> bool {
-        match self.tx.try_send(table) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(table)) => {
-                tracing::debug!(%table, "event queue full; notification dropped");
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(table)) => {
-                tracing::debug!(%table, "no daemon is listening; notification dropped");
-                false
-            }
+        if self.wake.is_closed() {
+            tracing::debug!(%table, "no daemon is listening; notification dropped");
+            return false;
         }
+        let mut pending = lock(&self.pending);
+        if pending.len() >= MAX_PENDING && !pending.contains(&table) {
+            tracing::warn!(%table, "{MAX_PENDING} tables are waiting; notification dropped");
+            return false;
+        }
+        pending.insert(table);
+        drop(pending);
+        let _ = self.wake.try_send(());
+        true
     }
 }
 
 impl EventStream {
     /// Wait for a change, then collect everything that arrives during the
-    /// debounce window.
+    /// debounce window. The tables come back once each, in order.
     ///
     /// Returns `None` when every sender is gone and nothing is pending.
     ///
-    /// **Cancel-safe.** Dropping this future — which the daemon does on every
-    /// `select!` its timer wins — keeps the window open and every table already
-    /// collected in it, so the next call resumes where this one stopped.
-    /// [`mpsc::Receiver::recv`] is itself cancel-safe, so nothing in flight is
-    /// lost either. A version that held the batch in a local would drop a burst
-    /// of notifications precisely when a scheduled cycle happened to fire
-    /// through the middle of it, and nothing would say so.
+    /// **Cancel-safe.** The daemon drops this future whenever a timer wins the
+    /// `select!`. The tables and the window's end are kept outside it, so the
+    /// next call resumes where this one stopped.
     pub async fn next_batch(&mut self) -> Option<Vec<TableRef>> {
-        loop {
-            let Some(closes_at) = self.closes_at else {
-                // No window open. Block until something happens — waking on a
-                // timer to find an empty queue is the polling this replaces.
-                let first = self.rx.recv().await?;
-                self.pending.insert(first);
-                self.closes_at = Some(tokio::time::Instant::now() + self.debounce);
-                continue;
-            };
-
-            // Then drain for the rest of the window. A writer committing every
-            // two seconds produces one cycle rather than thirty.
-            let remaining = closes_at.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(remaining, self.rx.recv()).await {
-                Ok(Some(table)) => {
-                    self.pending.insert(table);
+        let closes_at = match self.closes_at {
+            Some(at) => at,
+            None => {
+                while lock(&self.pending).is_empty() {
+                    self.wake.recv().await?;
                 }
-                // Senders gone, or the window closed. Either way this batch is
-                // complete — the tables already collected are still worth a
-                // cycle.
-                Ok(None) | Err(_) => break,
+                let at = tokio::time::Instant::now() + self.debounce;
+                *self.closes_at.insert(at)
             }
-        }
-
+        };
+        tokio::time::sleep_until(closes_at).await;
         self.closes_at = None;
-        let mut batch: Vec<TableRef> = std::mem::take(&mut self.pending).into_iter().collect();
-        // Deduplicated by the set, then ordered so a cycle's work is stable.
-        batch.sort();
-        Some(batch)
+        Some(
+            std::mem::take(&mut *lock(&self.pending))
+                .into_iter()
+                .collect(),
+        )
     }
 }
 
@@ -226,16 +213,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_full_queue_drops_rather_than_blocking() {
-        // A maintenance engine must never be able to stall the thing notifying
-        // it. The n-th notification for one table says nothing the first did
-        // not, so dropping is correct rather than merely tolerable.
-        let (events, _stream) = channel(Duration::from_secs(1));
+    async fn a_busy_table_does_not_crowd_out_the_others() {
+        let (events, mut stream) = channel(Duration::from_secs(1));
+        for _ in 0..MAX_PENDING + 100 {
+            assert!(events.notify(table("busy")));
+        }
+        assert!(events.notify(table("quiet")));
+        assert_eq!(
+            stream.next_batch().await.unwrap(),
+            vec![table("busy"), table("quiet")]
+        );
+    }
 
-        let accepted = (0..CHANNEL_DEPTH + 100)
+    #[tokio::test(start_paused = true)]
+    async fn only_distinct_tables_fill_the_queue_and_a_full_one_never_blocks() {
+        let (events, _stream) = channel(Duration::from_secs(1));
+        let accepted = (0..MAX_PENDING + 100)
             .filter(|i| events.notify(table(&format!("t{i}"))))
             .count();
+        assert_eq!(accepted, MAX_PENDING);
+        assert!(events.notify(table("t0")), "already waiting");
+    }
 
-        assert_eq!(accepted, CHANNEL_DEPTH);
+    #[tokio::test]
+    async fn a_notification_to_a_stopped_daemon_is_not_claimed_as_queued() {
+        let (events, stream) = channel(Duration::from_secs(1));
+        drop(stream);
+        assert!(!events.notify(table("a")));
     }
 }

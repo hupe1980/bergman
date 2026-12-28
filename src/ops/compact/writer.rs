@@ -303,10 +303,16 @@ fn writer_properties(
     // Row-group and page sizes decide how much a reader must fetch to answer a
     // predicate. A rewrite that ignored them would undo whatever the table's
     // owner tuned.
-    if let Some(size) = properties
-        .get("write.parquet.row-group-size-bytes")
-        .and_then(|s| s.trim().parse::<usize>().ok())
     {
+        // Iceberg's default. The parquet crate bounds a row group by its rows
+        // alone, and a wide table's would fill a whole output file, which no
+        // reader could then split.
+        const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
+        let size = properties
+            .get("write.parquet.row-group-size-bytes")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|size| *size > 0)
+            .unwrap_or(ROW_GROUP_BYTES);
         // `set_max_row_group_bytes`, not `set_max_row_group_size` — the latter
         // is a *row count*, and Iceberg's property is bytes. Passing a byte
         // figure to the row-count knob would cap row groups at 128 million rows
@@ -402,6 +408,22 @@ mod tests {
         .build()
         .unwrap()
         .metadata
+    }
+
+    #[test]
+    fn a_row_group_is_bounded_in_bytes_whether_or_not_the_table_says_so() {
+        for (value, expected) in [
+            (None, 128 << 20),
+            (Some("1000"), 1000),
+            (Some("0"), 128 << 20),
+        ] {
+            let set: Vec<_> = value
+                .map(|v| ("write.parquet.row-group-size-bytes", v))
+                .into_iter()
+                .collect();
+            let properties = writer_properties(&metadata(&set));
+            assert_eq!(properties.max_row_group_bytes(), Some(expected));
+        }
     }
 
     #[test]

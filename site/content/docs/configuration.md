@@ -45,7 +45,9 @@ namespaces = ["analytics", "streaming.raw"]
 | `policy_source` | | `"polaris"` reads each table's Apache Polaris maintenance policy as a layer below this file. Off when absent — see [below](#catalog-policy) |
 
 Properties reach both the catalog's file access and the object-store client
-orphan scanning uses. Prefer the provider chain or catalog-vended credentials
+orphan scanning uses, with the same names and defaults: S3 buckets are addressed as
+virtual hosts unless `s3.path-style-access` is true, which MinIO and most
+S3-compatible stores need. Prefer the provider chain or catalog-vended credentials
 over keys in `properties` — see [Operating](@/docs/operating.md#credentials).
 
 ### Catalog policy {#catalog-policy}
@@ -123,10 +125,9 @@ Ratios outside 0–1 are refused at startup, as is an empty `sort` list and a
 
 `max_group_bytes` and `max_input_files` bound a **file group**, the unit a
 rewrite commits at; a partition is bin-packed into as many groups as it needs
-([File groups](@/docs/compaction.md#file-groups)). `min_file_age` leaves a
-partition alone until its newest file has settled. `sort` orders rows within
-each file group. `max_sort_memory` is the executor's memory pool; the sort and
-the equality-delete anti-join **spill to disk** at it
+([File groups](@/docs/compaction.md#file-groups)). `sort` orders rows within
+each group. `max_sort_memory` is the executor's memory pool: the sort
+**spills to disk** at it, while the keys of equality deletes have to fit
 ([Compaction](@/docs/compaction.md#query-engine)).
 
 ### `manifests`
@@ -154,7 +155,8 @@ every table whose rule states none. `bergman run` ignores it; scope it with
 
 Five-field crontab in UTC, or six-field with seconds first. Weekdays count as
 crontab's do (`0` and `7` are Sunday). Restricting both the day of the month and
-the weekday is a startup error.
+the weekday is a startup error, and so is a schedule that never occurs, such as
+`0 0 30 2 *`.
 
 ### `skip`
 
@@ -198,13 +200,14 @@ operation_timeout         = "1h"           # optional; bounds unbounded waiting
   compacted, and the plan says so.
   Expiration, manifest rewriting and orphan removal never consume it.
 - `maintenance_window` governs when work *begins*; a cycle under way finishes.
-  Outside it, `run` reports every planned table as deferred and
+  Outside it, `run` starts nothing, says so, and reports every table with work as deferred;
   [`daemon`](@/docs/operating.md#as-a-daemon) sleeps to the window's edge. **The
   timezone is mandatory** — `"22:00-06:00"` alone is a startup error.
 - `operation_timeout` bounds *waiting* — an object store that accepts a
   connection and never answers. Cancelling is safe: an interrupted rewrite
-  leaves only unreferenced files, and a commit is one atomic request. Absent by
-  default; meant for the daemon.
+  leaves only unreferenced files, and a commit is one atomic request. A compaction
+  that runs out of time reports the groups it committed. Absent by default; meant for
+  the daemon.
 
 ## Global flags
 

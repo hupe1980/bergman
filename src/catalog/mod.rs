@@ -220,12 +220,15 @@ impl CatalogConfig {
         self.token_env
             .as_ref()
             .map(|var| {
-                std::env::var(var).map_err(|_| {
-                    Error::config(format!(
-                        "catalog \"{}\": token_env names ${var}, which is not set",
-                        self.name
-                    ))
-                })
+                std::env::var(var)
+                    .ok()
+                    .filter(|token| !token.is_empty())
+                    .ok_or_else(|| {
+                        Error::config(format!(
+                            "catalog \"{}\": token_env names ${var}, which is not set or is empty",
+                            self.name
+                        ))
+                    })
             })
             .transpose()
     }
@@ -252,10 +255,14 @@ impl CatalogConfig {
                 &self.uri,
             )?
         };
-        let tokens = Arc::new(crate::commit::TokenSource::new(
-            credential,
-            crate::commit::http_client(&self.properties)?,
-        ));
+        // `header.*` is meant for the catalog and may carry a secret, so an
+        // identity provider somewhere else is not sent it.
+        let client = if credential.leaves(&self.uri) {
+            crate::commit::http_client(&HashMap::new())?
+        } else {
+            crate::commit::http_client(&self.properties)?
+        };
+        let tokens = Arc::new(crate::commit::TokenSource::new(credential, client));
 
         // The commit client first: it reads `/v1/config` and refuses a catalog
         // that does not advertise table commits, which is the better failure to

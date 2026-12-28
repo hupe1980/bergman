@@ -29,20 +29,51 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// Render a duration in whole units, largest first.
+/// Render a duration in its two largest units, so a threshold of 90 minutes
+/// does not read as an hour.
 pub fn human_duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
-    match secs {
-        0 => "0s".to_string(),
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86400),
+    let (large, unit, small, below) = match secs {
+        s if s < 60 => return format!("{s}s"),
+        s if s < 3600 => (s / 60, "m", s % 60, "s"),
+        s if s < 86400 => (s / 3600, "h", s % 3600 / 60, "m"),
+        s => (s / 86400, "d", s % 86400 / 3600, "h"),
+    };
+    match small {
+        0 => format!("{large}{unit}"),
+        small => format!("{large}{unit} {small}{below}"),
+    }
+}
+
+/// Render a fraction of one as a percentage, with a decimal when it has one:
+/// 74.6% held against 75% must not read as 75% against 75%.
+pub fn human_ratio(ratio: f64) -> String {
+    let tenths = (ratio * 1000.0).round();
+    if tenths % 10.0 == 0.0 {
+        format!("{:.0}%", tenths / 10.0)
+    } else {
+        format!("{:.1}%", tenths / 10.0)
+    }
+}
+
+/// `1 catalog`, `2 catalogs`.
+pub fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("{n} {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn counts_read_as_english() {
+        assert_eq!(super::plural(1, "catalog"), "1 catalog");
+        assert_eq!(super::plural(0, "rule"), "0 rules");
+        assert_eq!(super::plural(3, "rule"), "3 rules");
+    }
+
     use super::*;
     use std::time::Duration;
 
@@ -65,10 +96,21 @@ mod tests {
     }
 
     #[test]
-    fn durations_render_in_whole_units() {
+    fn ratios_keep_the_decimal_that_decides() {
+        assert_eq!(human_ratio(0.75), "75%");
+        assert_eq!(human_ratio(0.746), "74.6%");
+        assert_eq!(human_ratio(0.0), "0%");
+        assert_eq!(human_ratio(1.0), "100%");
+    }
+
+    #[test]
+    fn durations_render_in_their_two_largest_units() {
         assert_eq!(human_duration(Duration::from_secs(0)), "0s");
         assert_eq!(human_duration(Duration::from_secs(45)), "45s");
         assert_eq!(human_duration(Duration::from_secs(3600)), "1h");
+        assert_eq!(human_duration(Duration::from_secs(5400)), "1h 30m");
+        assert_eq!(human_duration(Duration::from_secs(61)), "1m 1s");
         assert_eq!(human_duration(Duration::from_secs(7 * 86400)), "7d");
+        assert_eq!(human_duration(Duration::from_secs(36 * 3600)), "1d 12h");
     }
 }

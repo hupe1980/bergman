@@ -20,7 +20,7 @@ pub use audit::{AuditObserver, AuditRecord, AuditSink, JsonlSink, NullSink};
 #[cfg(feature = "metrics")]
 pub use metrics::{MAX_NAMESPACE_SERIES, Metrics, OVERFLOW_NAMESPACE, OperationLabels, WorkLabels};
 #[cfg(feature = "metrics")]
-pub use serve::{EventToken, router, router_with_events, serve};
+pub use serve::{EventEndpoint, EventToken, listen, router, router_with_events, serve};
 
 use std::sync::Arc;
 

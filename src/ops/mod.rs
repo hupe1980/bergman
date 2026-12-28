@@ -39,7 +39,8 @@ use crate::obs::{MaintenanceObserver, OperationContext};
 /// handles for every operation, and a long positional list is where a caller
 /// eventually swaps two `&dyn` arguments that happen to typecheck.
 pub struct OpEnv<'a> {
-    /// The table as the plan saw it.
+    /// The table as it stood when this operation began — not as the plan saw it,
+    /// because the operations before this one have moved it since.
     pub table: &'a Table,
     /// How the catalog addresses it.
     pub ident: &'a TableIdent,
@@ -72,6 +73,12 @@ pub struct OpEnv<'a> {
     /// How many CPU threads one file group's rewrite may use, from
     /// `limits.compaction_parallelism` resolved against the machine.
     pub compaction_parallelism: usize,
+    /// When this operation stops, from `limits.operation_timeout`.
+    ///
+    /// Only compaction reads it, because only compaction commits more than once
+    /// and has something to report about what landed before. Whoever builds the
+    /// environment enforces it on the rest.
+    pub deadline: Option<tokio::time::Instant>,
 }
 
 impl<'a> OpEnv<'a> {
@@ -155,9 +162,13 @@ impl TableLoader for Arc<dyn iceberg::Catalog> {
 ///
 /// A gateway timeout says nothing about whether the catalog applied the commit.
 /// Reporting a failure would call a finished rewrite undone; sending it again
-/// would lose to itself and be reported as another writer's conflict. The
-/// snapshot's id settles it: Bergman chose it, so finding it in the table means
-/// the commit landed.
+/// would lose to itself and be reported as another writer's conflict. The table
+/// settles it: a snapshot Bergman added is there under the id Bergman chose, and
+/// the snapshots it expired are gone.
+///
+/// A conflict is looked up as well when a snapshot was added. A request that is
+/// sent again because the catalog was busy, by this client or by a proxy, loses
+/// to itself if the first one was applied.
 pub(crate) async fn commit(
     committer: &dyn crate::commit::TableCommitter,
     loader: &dyn TableLoader,
@@ -166,21 +177,35 @@ pub(crate) async fn commit(
     updates: Vec<iceberg::TableUpdate>,
     ctx: crate::obs::OperationContext<'_>,
 ) -> crate::error::Result<()> {
-    let ours = updates.iter().find_map(|update| match update {
-        iceberg::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
-        _ => None,
-    });
+    let (mut added, mut expired) = (None, Vec::new());
+    for update in &updates {
+        match update {
+            iceberg::TableUpdate::AddSnapshot { snapshot } => added = Some(snapshot.snapshot_id()),
+            iceberg::TableUpdate::RemoveSnapshots { snapshot_ids } => {
+                expired.extend(snapshot_ids.iter().copied());
+            }
+            _ => {}
+        }
+    }
     let outcome = committer.commit(ident, requirements, updates, ctx).await;
-    let (Err(crate::Error::CommitUnknown { detail, .. }), Some(ours)) = (&outcome, ours) else {
+    let detail = match &outcome {
+        Err(crate::Error::CommitUnknown { detail, .. }) => detail,
+        Err(crate::Error::CommitConflict { detail, .. }) if added.is_some() => detail,
+        _ => return outcome,
+    };
+    let Ok(table) = loader.reload(ident).await else {
         return outcome;
     };
-    match loader.reload(ident).await {
-        Ok(table) if table.metadata().snapshot_by_id(ours).is_some() => {
-            tracing::info!(table = %ctx.table, detail, "the commit was applied after all");
-            Ok(())
-        }
-        _ => outcome,
+    let has = |id: i64| table.metadata().snapshot_by_id(id).is_some();
+    let landed = match added {
+        Some(ours) => has(ours),
+        None => !expired.is_empty() && !expired.iter().any(|id| has(*id)),
+    };
+    if !landed {
+        return outcome;
     }
+    tracing::info!(table = %ctx.table, detail, "the commit was applied after all");
+    Ok(())
 }
 
 /// How many times a commit is retried before the operation gives up for this

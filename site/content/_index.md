@@ -1,5 +1,5 @@
 +++
 title = "Bergman — Iceberg maintenance without the JVM"
-description = "A Rust-native maintenance engine for Apache Iceberg. Policy-driven compaction, snapshot expiration, manifest rewriting and orphan-file cleanup, in one crate and one binary — no Spark, no Trino, no cluster."
+description = "Compact small files, expire snapshots, rewrite manifests and remove orphan files in Apache Iceberg tables. One Rust binary, driven by policy. No Spark, no JVM."
 template = "index.html"
 +++

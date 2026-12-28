@@ -15,7 +15,7 @@ mod planner;
 mod report;
 mod why;
 
-pub(crate) use planner::evaluate;
+pub(crate) use planner::{Evaluation, evaluate};
 pub use planner::{PlanContext, plan_table};
 pub use report::{Changes, OperationOutcome, OperationResult, RunReport, TableOutcome};
 pub use why::{Evidence, Explanation, Measure, TableWhy, Verdict};
@@ -166,6 +166,16 @@ impl TablePlan {
     /// Whether this entry describes work rather than only an explanation.
     pub fn has_work(&self) -> bool {
         !self.operations.is_empty()
+    }
+
+    /// This entry in a run report, with what its operations came to.
+    pub(crate) fn outcome(&self, operations: Vec<OperationOutcome>) -> TableOutcome {
+        TableOutcome {
+            table: self.table.clone(),
+            matched_rule: self.policy.matched_rule.clone(),
+            operations,
+            notes: self.notes.clone(),
+        }
     }
 }
 
@@ -325,6 +335,10 @@ impl MaintenancePlan {
     /// Tables left with no operations keep their notes and stay in the plan, as
     /// in [`Self::apply_budget`].
     pub fn retain_operations(&mut self, kinds: &[OperationKind]) {
+        // The budget holds back rewrites, and nothing else is waiting for it.
+        if !kinds.iter().any(OperationKind::reads_data_files) {
+            self.deferred.clear();
+        }
         for table in &mut self.tables {
             table.operations.retain(|op| kinds.contains(&op.kind));
         }
@@ -478,6 +492,7 @@ mod tests {
                 misread_partitions: None,
                 missed_deletes: None,
                 gc_disabled: None,
+                hidden_refs: None,
             },
             policy: effective,
             operations: ops

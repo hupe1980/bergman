@@ -6,8 +6,7 @@ author = "hupe1980"
 
 compile_sass = true
 build_search_index = true
-generate_feeds = true
-feed_filenames = ["atom.xml"]
+generate_feeds = false
 
 # Every page is written as one document; `taxonomies` would add index pages
 # nobody links to.
@@ -61,6 +60,21 @@ link = "docs/getting-started/"
 q = "How do I expire Iceberg snapshots without Spark?"
 a = "Run bergman run --only expire-snapshots. It follows the table's own retention properties, or a maximum age and a minimum count you set, never expires a snapshot that a branch or tag keeps, and can delete the files expiration leaves behind."
 link = "docs/snapshots/"
+
+[[extra.faq]]
+q = "How do I find out which Iceberg tables need maintenance?"
+a = "Run bergman inspect. For every table it prints the number of data files, their median and 95th-percentile size, the share of rows named by delete files, and how many snapshots and manifests it holds. It reads manifest metadata only and writes nothing."
+link = "docs/getting-started/#look-before-you-write"
+
+[[extra.faq]]
+q = "How do I compact Iceberg tables with equality deletes from Flink or CDC?"
+a = "Enable compaction. Bergman rewrites a partition once delete records exceed a share of its rows, 10% by default, even when its files are well sized. It applies the equality deletes in one hash join, retires the delete files, and by default leaves a partition alone until it has gone an hour without a write."
+link = "docs/compaction/#delete-files"
+
+[[extra.faq]]
+q = "How often should Iceberg maintenance run?"
+a = "Once an hour is a sensible start. Checking a table that needs nothing costs a few metadata reads, because measurements and not the schedule decide whether anything is rewritten. Orphan removal is the exception: it lists the whole table location, so the daemon does it at most once a day by default."
+link = "docs/operating/"
 
 [[extra.faq]]
 q = "Which Iceberg catalogs does Bergman work with?"

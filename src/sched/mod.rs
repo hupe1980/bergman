@@ -58,8 +58,9 @@ pub struct Cycle {
     pub number: u64,
     /// Why it ran.
     pub trigger: Trigger,
-    /// What it did, or the error that stopped it.
-    pub outcome: Result<RunReport>,
+    /// What it did. A catalog that could not be reached is in here, under
+    /// [`RunReport::unexamined`].
+    pub report: RunReport,
 }
 
 /// Runs maintenance cycles until cancelled.
@@ -134,10 +135,16 @@ impl Daemon {
             // times a night is a daemon whose logs nobody reads. Whatever comes
             // due while it is shut runs together when it opens.
             let now = chrono::Utc::now();
-            let wake = timetable.next_due().max(now);
-            let wake = policy
-                .window()
-                .map_or(wake, |window| crate::policy::next_open(window, wake));
+            let opens = |at| {
+                policy
+                    .window()
+                    .map_or(at, |window| crate::policy::next_open(window, at))
+            };
+            let until = |at: chrono::DateTime<chrono::Utc>| {
+                tokio::time::sleep((at - now).to_std().unwrap_or_default())
+            };
+            let wake = opens(timetable.next_due().max(now));
+            let open = opens(now);
             self.status
                 .next_due(wake, &Trigger::Timer(timetable.due_by(wake)));
 
@@ -147,7 +154,13 @@ impl Daemon {
                 // several cycles to notice it was asked to stop.
                 biased;
                 () = &mut shutdown => return Ok(completed),
-                batch = next_batch(&mut events) => match batch {
+                // Not taken from the stream while the window is shut: a batch
+                // handed to a cycle that may not work would be spent on it. The
+                // stream keeps collecting meanwhile.
+                batch = async {
+                    until(open).await;
+                    next_batch(&mut events).await
+                } => match batch {
                     Some(tables) => {
                         let trigger = Trigger::Event { tables: tables.len() };
                         (Scope::Tables(tables), trigger)
@@ -160,7 +173,7 @@ impl Daemon {
                         continue;
                     }
                 },
-                () = tokio::time::sleep((wake - now).to_std().unwrap_or_default()) => {
+                () = until(wake) => {
                     let due = timetable.take_due(chrono::Utc::now());
                     if due.is_empty() {
                         // The timer and the wall clock disagree by a moment.
@@ -172,26 +185,26 @@ impl Daemon {
 
             completed += 1;
             self.status.started(completed, &trigger);
-            let outcome = self.cycle(&scope).await;
+            let report = self.cycle(&scope).await;
             self.status.finished(
                 completed,
                 &trigger,
                 |table| scope.covers(table, policy),
-                outcome.as_ref().map_err(ToString::to_string),
+                &report,
             );
             on_cycle(Cycle {
                 number: completed,
                 trigger,
-                outcome,
+                report,
             });
         }
     }
 
     /// Plan and run once, over whatever the trigger scoped it to.
-    async fn cycle(&self, scope: &Scope) -> Result<RunReport> {
+    async fn cycle(&self, scope: &Scope) -> RunReport {
         let plan = match scope {
-            Scope::Due(due) => self.bergman.plan_due(due.clone()).await?,
-            Scope::Tables(tables) => self.bergman.plan_tables(tables).await?,
+            Scope::Due(due) => self.bergman.plan_due(due.clone()).await,
+            Scope::Tables(tables) => self.bergman.plan_tables(tables).await,
         };
         self.bergman.run(&plan).await
     }
