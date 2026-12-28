@@ -5,6 +5,9 @@
 
 use std::collections::HashMap;
 
+use iceberg::metadata_columns::{
+    RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_ROW_ID,
+};
 use iceberg::spec::{
     DataFile, DataFileBuilder, Datum, NullOrder, PrimitiveLiteral, PrimitiveType, SortDirection,
     TableMetadata, Transform,
@@ -15,6 +18,11 @@ use crate::policy::SortColumn;
 
 const DEFAULT_MODE: &str = "write.metadata.metrics.default";
 const COLUMN_MODE: &str = "write.metadata.metrics.column.";
+
+const LINEAGE: [i32; 2] = [
+    RESERVED_FIELD_ID_ROW_ID,
+    RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
+];
 
 /// Finish the entries of files written with exact bounds.
 pub(super) fn finish(
@@ -128,7 +136,10 @@ impl Modes {
     fn counts(&self, counts: &HashMap<i32, u64>) -> HashMap<i32, u64> {
         counts
             .iter()
-            .filter(|(id, _)| self.mode(**id) != Mode::None)
+            // The lineage columns are Bergman's and not the table's to switch
+            // off: their counts are how the snapshot producer knows that a file
+            // carries them.
+            .filter(|(id, _)| self.mode(**id) != Mode::None || LINEAGE.contains(id))
             .map(|(id, n)| (*id, *n))
             .collect()
     }

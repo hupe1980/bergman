@@ -478,18 +478,6 @@ impl EffectiveCompaction {
             raw as u64
         }
     }
-
-    /// Which of a partition's files a rewrite would actually read — the rule that
-    /// decides what compaction *costs*. The same line Spark draws in
-    /// `SizeBasedFileRewriter.filterFiles`.
-    ///
-    /// - **too small** — merging it is the point;
-    /// - **oversized** — nothing else splits it, and no reader can divide it;
-    /// - **carrying deletes** — whatever its size, because the rewrite is what
-    ///   retires the delete files.
-    pub fn is_eligible(&self, size: u64, has_deletes: bool) -> bool {
-        has_deletes || size < self.small_file_threshold() || size > self.large_file_threshold()
-    }
 }
 
 /// Resolved snapshot expiration settings.
@@ -952,11 +940,9 @@ mod tests {
             zeroed.compaction.target_file_size.from,
             Provenance::IcebergDefault
         );
-        assert!(zeroed.compaction.large_file_threshold() > 0);
         assert!(
-            !zeroed
-                .compaction
-                .is_eligible(spec_defaults::TARGET_FILE_SIZE, false),
+            zeroed.compaction.small_file_threshold() < spec_defaults::TARGET_FILE_SIZE
+                && zeroed.compaction.large_file_threshold() > spec_defaults::TARGET_FILE_SIZE,
             "a file at the target size must be neither small nor oversized"
         );
 

@@ -134,7 +134,11 @@ pub async fn run(
     let own_names = underscored_partitions(table.metadata());
     let own_metadata = crate::commit::metadata_dir(table.metadata());
     let elsewhere = reachable.keys_outside(&location);
-    let cutoff = now - chrono::Duration::from_std(min_age).unwrap_or(chrono::Duration::MAX);
+    // An age longer than the calendar means nothing is old enough.
+    let cutoff = chrono::Duration::from_std(min_age)
+        .ok()
+        .and_then(|age| now.checked_sub_signed(age))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
 
     // The listing is consumed as a stream and reduced to candidates as it
     // arrives. Materializing it first would hold every object in a table's
@@ -366,14 +370,16 @@ fn nested_refusal(table_ref: &crate::policy::TableRef, location: &str, nested: &
         "remove-orphans",
         table_ref,
         format!(
-            "table {nested:?} lives inside this table's location {location:?}; \
+            "a table at {nested:?} lives in this table's location {location:?}; \
              its live files would look like orphans here. Move one of the two, or \
              exclude this table from orphan removal."
         ),
     )
 }
 
-/// Whether any table Bergman has examined lives inside this one's location.
+/// Whether any other table Bergman has examined lives in this one's location,
+/// or at it: two tables registered over one directory each see the other's
+/// files as garbage.
 ///
 /// The cheap half of check 5, and an incomplete one: the ledger it consults
 /// only holds tables this process has already loaded, so a nested table that no
@@ -383,9 +389,10 @@ fn nested_refusal(table_ref: &crate::policy::TableRef, location: &str, nested: &
 /// [`nested_table_root`] exists and why it, not this, is the check that has to
 /// hold.
 fn nested_sibling<'a>(location: &str, siblings: &'a [String]) -> Option<&'a String> {
-    siblings
-        .iter()
-        .find(|sibling| reachability::is_inside(location, sibling))
+    let own = reachability::normalize(location);
+    siblings.iter().find(|sibling| {
+        reachability::is_inside(location, sibling) || reachability::normalize(sibling) == own
+    })
 }
 
 /// The root of a foreign table, if this listed path betrays one.
@@ -468,12 +475,11 @@ fn reverify(candidates: Vec<Doomed>, reachable_now: &ReachableSet) -> (Vec<Doome
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::reachability::normalize;
 
     fn reachable_with(paths: &[&str]) -> ReachableSet {
         let mut set = ReachableSet::default();
         for path in paths {
-            set.data_files.insert(normalize(path), 1);
+            set.insert(path);
         }
         set
     }
@@ -547,11 +553,9 @@ mod tests {
     }
 
     #[test]
-    fn a_table_does_not_nest_inside_itself() {
-        // Every table is in the sibling list, including this one, and a check
-        // that said "yes" would refuse every table on earth.
-        let siblings = vec!["s3://b/wh/db/events".to_string()];
-        assert_eq!(nested_sibling("s3://b/wh/db/events", &siblings), None);
+    fn a_table_sharing_this_ones_location_counts_as_nested() {
+        let siblings = vec!["s3a://b/wh/db/events/".to_string()];
+        assert!(nested_sibling("s3://b/wh/db/events", &siblings).is_some());
     }
 
     #[test]

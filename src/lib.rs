@@ -31,11 +31,11 @@
 //! }
 //!
 //! // Still read-only: what would maintenance do about it?
-//! let plan = bergman.plan().await?;
+//! let plan = bergman.plan().await;
 //! println!("{} operations across {} tables", plan.operation_count(), plan.tables.len());
 //!
 //! // The first call that writes anything.
-//! let report = bergman.run(&plan).await?;
+//! let report = bergman.run(&plan).await;
 //! println!("{report}");
 //! # Ok(())
 //! # }

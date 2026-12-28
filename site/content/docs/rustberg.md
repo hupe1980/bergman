@@ -62,13 +62,9 @@ filter or column mask.
 
 Bergman's JSONL trail records *why* — rule, trigger, measurement. Rustberg's
 records *who was allowed to* — principal, decision, matched Cedar policies.
-Bergman sends its **run id** as `X-Request-Id` on every commit it authors, the
-same id its own audit records carry, and `X-Bergman-Operation` names the
+Bergman sends its **run id** as `X-Request-Id` on every commit, snapshot expiration
+included: the same id its own audit records carry. `X-Bergman-Operation` names the
 operation. One grep joins the two logs.
-
-**Snapshot expiration sits outside the join**: it commits through upstream's
-action and carries no header ([Status](@/docs/status.md#where-the-seam-falls)).
-Those commits are still authorized and audited under the same principal.
 
 ## Licensing
 

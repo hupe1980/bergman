@@ -1,26 +1,15 @@
-# Bergman's container image: a static musl binary on a distroless base. No
-# shell, no package manager, no libc to keep patched. A maintenance engine holds
-# catalog credentials and delete permission on a warehouse, so the smallest
-# reachable surface is worth having.
+# A static musl binary on a distroless base: no shell, no package manager, no libc.
 #
-# The binary is built outside this file rather than in a build stage of it, and
-# that is the point: the release workflow has already compiled exactly these
-# binaries for the tarballs it publishes, so the image ships *those* — the same
-# bytes an operator can verify against the published `.sha256`, not a second
-# compile that happens to agree. It also means nothing here executes, so buildx
-# produces both architectures with no emulation.
-#
-# `just image` builds the binary first and then this. See the justfile.
+# The binary is built beforehand, so the image ships the same bytes as the
+# released tarballs. `just image` builds both.
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-# `amd64` or `arm64`, set by buildx for each platform it is asked for. Nothing
-# in this file executes, so producing both needs no emulation at all.
+# `amd64` or `arm64`, set by buildx.
 ARG TARGETARCH
 COPY dist/bergman-${TARGETARCH} /usr/local/bin/bergman
 
-# Non-root by default. Bergman needs no filesystem of its own — configuration
-# is mounted, and everything else lives in object storage.
+# Configuration is mounted; everything else lives in object storage.
 USER nonroot:nonroot
 
 # Where a mounted ConfigMap is expected.
@@ -31,8 +20,8 @@ EXPOSE 9090
 
 ENTRYPOINT ["/usr/local/bin/bergman"]
 
-# One cycle and exit: the shape a CronJob wants, and the one most deployments
-# should use. Override with `["daemon", "--listen", "0.0.0.0:9090"]`.
+# One cycle and exit, for a CronJob. Override with
+# `["daemon", "--listen", "0.0.0.0:9090"]`.
 CMD ["run"]
 
 LABEL org.opencontainers.image.title="bergman" \

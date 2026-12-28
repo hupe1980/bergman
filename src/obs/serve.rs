@@ -13,6 +13,7 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use tokio::net::TcpListener;
 
 use crate::error::{Error, Result};
 use crate::obs::Metrics;
@@ -50,9 +51,14 @@ impl std::fmt::Debug for EventToken {
 }
 
 impl EventToken {
-    /// Require this bearer token on every notification.
-    pub fn new(token: impl Into<String>) -> Self {
-        Self(Arc::new(token.into()))
+    /// Require this bearer token on every notification. Not an empty one, which
+    /// anybody can present.
+    pub fn new(token: impl Into<String>) -> Result<Self> {
+        let token = token.into();
+        if token.is_empty() {
+            return Err(Error::config("the token for /events is empty"));
+        }
+        Ok(Self(Arc::new(token)))
     }
 
     /// Whether a presented `Authorization` header matches.
@@ -79,33 +85,34 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// What `/events` needs to serve a request.
-#[derive(Clone)]
-struct EventState {
-    events: crate::sched::Events,
-    /// `None` leaves the endpoint open, which is correct only on a loopback or
-    /// mesh-protected bind — see [`router_with_events`].
-    token: Option<EventToken>,
+#[derive(Debug, Clone)]
+pub struct EventEndpoint {
+    /// Where a notification goes.
+    pub events: crate::sched::Events,
+    /// The configured catalogs (see [`Bergman::catalogs`](crate::Bergman::catalogs)).
+    /// A notification for any other is refused: accepted, it would do nothing,
+    /// and a misnamed bridge would look like a working one.
+    pub catalogs: Vec<String>,
+    /// The token every notification must carry.
+    ///
+    /// Unlike `/metrics` and `/health`, this endpoint *causes work*: a
+    /// notification makes the daemon list object storage and rewrite data.
+    /// `None` leaves it open, which is right only on a loopback bind or behind a
+    /// mesh that authenticates for you.
+    pub token: Option<EventToken>,
 }
 
 /// The same, plus an endpoint that accepts table-changed notifications from a
 /// bridge to whatever bus you run.
-///
-/// # `token`
-///
-/// Unlike `/metrics` and `/health`, this endpoint *causes work*: a notification
-/// makes the daemon list object storage and rewrite data. `None` leaves it open,
-/// which is right only on a loopback bind or behind a mesh that authenticates
-/// for you.
 pub fn router_with_events(
     metrics: Arc<Metrics>,
     status: StatusBoard,
-    events: crate::sched::Events,
-    token: Option<EventToken>,
+    endpoint: EventEndpoint,
 ) -> Router {
     router(metrics, status).merge(
         Router::new()
             .route("/events", axum::routing::post(receive_event))
-            .with_state(EventState { events, token }),
+            .with_state(endpoint),
     )
 }
 
@@ -253,7 +260,7 @@ fn cloud_event(
 /// when they have found the right shape. `Bytes` has no failure mode of its
 /// own.
 async fn receive_event(
-    State(state): State<EventState>,
+    State(state): State<EventEndpoint>,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -276,14 +283,20 @@ async fn receive_event(
         Err(reason) => return (StatusCode::BAD_REQUEST, reason),
     };
 
-    // Accepted either way. A full queue means a cycle is already pending for
-    // more tables than it can be told about, and answering 503 would have a
-    // bridge retry a notification that is already redundant.
-    let queued = state.events.notify(table);
-    (
-        StatusCode::ACCEPTED,
-        if queued { "queued" } else { "coalesced" },
-    )
+    if !state.catalogs.contains(&table.catalog) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "no catalog of that name is configured",
+        );
+    }
+    if state.events.notify(table) {
+        (StatusCode::ACCEPTED, "queued")
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many tables are waiting, or the daemon is stopping",
+        )
+    }
 }
 
 async fn scrape(State(metrics): State<Arc<Metrics>>) -> impl IntoResponse {
@@ -313,24 +326,30 @@ async fn serve_status(State(status): State<StatusBoard>) -> impl IntoResponse {
     axum::Json(status.snapshot())
 }
 
+/// Bind the address `/metrics` and the rest are served on.
+///
+/// Apart from [`serve`] so that an address already in use stops the daemon
+/// before it starts, rather than leaving one running that nobody can scrape.
+pub async fn listen(addr: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|e| Error::config(format!("cannot listen on {addr}: {e}")))
+}
+
 /// Serve until `shutdown` resolves.
 ///
-/// With `events`, `/events` is served too.
+/// With an `endpoint`, `/events` is served too.
 pub async fn serve(
-    addr: SocketAddr,
+    listener: TcpListener,
     metrics: Arc<Metrics>,
     status: StatusBoard,
-    events: Option<crate::sched::Events>,
-    token: Option<EventToken>,
+    endpoint: Option<EventEndpoint>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::config(format!("cannot listen on {addr}: {e}")))?;
-
-    let router = match events {
-        Some(events) => {
-            if token.is_none() && !addr.ip().is_loopback() {
+    let addr = listener.local_addr()?;
+    let router = match endpoint {
+        Some(endpoint) => {
+            if endpoint.token.is_none() && !addr.ip().is_loopback() {
                 // Loud rather than fatal: some deployments really are behind a
                 // mesh that authenticates for them, and refusing to start would
                 // be wrong for those. Saying nothing would be wrong for
@@ -342,8 +361,8 @@ pub async fn serve(
                      storage and rewrite data"
                 );
             }
-            tracing::info!(%addr, authenticated = token.is_some(), "serving /metrics, /health, /status and /events");
-            router_with_events(metrics, status, events, token)
+            tracing::info!(%addr, authenticated = endpoint.token.is_some(), "serving /metrics, /health, /status and /events");
+            router_with_events(metrics, status, endpoint)
         }
         None => {
             tracing::info!(%addr, "serving /metrics, /health and /status");
@@ -363,6 +382,32 @@ mod tests {
     use crate::obs::{MaintenanceObserver, OperationContext};
     use crate::plan::{OperationKind, OperationResult};
     use crate::policy::TableRef;
+
+    fn endpoint(events: crate::sched::Events, token: Option<EventToken>) -> EventEndpoint {
+        EventEndpoint {
+            events,
+            catalogs: vec!["prod".into()],
+            token,
+        }
+    }
+
+    #[test]
+    fn an_empty_token_is_no_token() {
+        assert!(EventToken::new("").is_err());
+        assert!(EventToken::new("s3cret").is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_event_for_an_unknown_catalog_is_refused() {
+        // Accepting it would do nothing, and tell a misconfigured bridge that
+        // all is well. `GOOD_EVENT` is the control.
+        const TYPO: &str = r#"{"catalog":"prd","namespace":["analytics"],"table":"events"}"#;
+        assert_eq!(
+            post_body(None, None, GOOD_EVENT).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(post_body(None, None, TYPO).await, StatusCode::BAD_REQUEST);
+    }
 
     async fn get_body(path: &str, metrics: Arc<Metrics>) -> (StatusCode, String) {
         use axum::body::Body;
@@ -441,7 +486,11 @@ mod tests {
         let (sender, _stream) = crate::sched::channel(std::time::Duration::from_secs(1));
         let routers = [
             router(Arc::new(Metrics::new()), board.clone()),
-            router_with_events(Arc::new(Metrics::new()), board.clone(), sender, None),
+            router_with_events(
+                Arc::new(Metrics::new()),
+                board.clone(),
+                endpoint(sender, None),
+            ),
         ];
         board.started(7, &crate::sched::Trigger::Event { tables: 1 });
 
@@ -473,7 +522,11 @@ mod tests {
         use tower::ServiceExt;
 
         let (events, mut stream) = crate::sched::channel(std::time::Duration::from_millis(1));
-        let router = router_with_events(Arc::new(Metrics::new()), StatusBoard::new(), events, None);
+        let router = router_with_events(
+            Arc::new(Metrics::new()),
+            StatusBoard::new(),
+            endpoint(events, None),
+        );
 
         let response = router
             .oneshot(
@@ -581,7 +634,7 @@ mod tests {
     async fn a_cloud_event_is_authenticated_before_it_is_parsed() {
         // The same oracle the native shape is protected from: a malformed
         // CloudEvent must not earn a 400 an unauthenticated caller can read.
-        let token = Some(EventToken::new("s3cret"));
+        let token = Some(EventToken::new("s3cret").unwrap());
         assert_eq!(
             post_body(token.clone(), None, "{\"specversion\":\"1.0\"}").await,
             StatusCode::UNAUTHORIZED
@@ -611,8 +664,11 @@ mod tests {
         use tower::ServiceExt;
 
         let (events, _stream) = crate::sched::channel(std::time::Duration::from_millis(1));
-        let router =
-            router_with_events(Arc::new(Metrics::new()), StatusBoard::new(), events, token);
+        let router = router_with_events(
+            Arc::new(Metrics::new()),
+            StatusBoard::new(),
+            endpoint(events, token),
+        );
 
         let mut request = Request::builder()
             .method("POST")
@@ -635,7 +691,7 @@ mod tests {
         // extractor runs before the handler, so a malformed body would answer
         // 422 and a well-formed one 401, telling an unauthenticated caller when
         // they had found the right shape.
-        let token = || Some(EventToken::new("s3cret"));
+        let token = || Some(EventToken::new("s3cret").unwrap());
 
         for body in [GOOD_EVENT, "not json at all", "{}", ""] {
             assert_eq!(
@@ -659,7 +715,7 @@ mod tests {
         // object storage and can rewrite data. An open one on a routable
         // address lets anyone who can reach the port spend the warehouse's
         // money.
-        let token = || Some(EventToken::new("s3cret"));
+        let token = || Some(EventToken::new("s3cret").unwrap());
 
         assert_eq!(post_event(token(), None).await, StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -734,7 +790,7 @@ mod tests {
     #[test]
     fn a_token_never_reaches_a_log() {
         // `EventToken` is held by the router and reachable by `Debug` from it.
-        let token = EventToken::new("s3cret");
+        let token = EventToken::new("s3cret").unwrap();
         assert!(!format!("{token:?}").contains("s3cret"));
     }
 

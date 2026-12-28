@@ -5,6 +5,15 @@
 //! for a terminal. The library is driven by this module through exactly the
 //! public API an embedder gets, which is how that API stays sufficient.
 
+/// Print to standard output, and leave quietly when nobody reads it any more:
+/// `bergman plan | head` is not a crash, which is what `print!` makes of it.
+macro_rules! out {
+    ($($arg:tt)*) => { $crate::cli::emit(format_args!($($arg)*)) };
+}
+macro_rules! outln {
+    ($($arg:tt)*) => { $crate::cli::emit(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
 mod render;
 
 use std::path::PathBuf;
@@ -39,7 +48,8 @@ pub struct Cli {
     #[arg(long, global = true, env = "BERGMAN_AUDIT_LOG")]
     audit_log: Option<PathBuf>,
 
-    /// Log level (`error`, `warn`, `info`, `debug`, `trace`).
+    /// Log level (`error`, `warn`, `info`, `debug`, `trace`), or directives
+    /// such as `warn,bergman=debug`.
     #[arg(long, global = true, env = "BERGMAN_LOG", default_value = "warn")]
     log: String,
 
@@ -126,8 +136,9 @@ enum Command {
     /// that set the threshold. The answer comes from the evaluation `plan`
     /// makes, so the two cannot disagree.
     Why {
-        /// The table, as `catalog.namespace.table`.
-        table: String,
+        /// The table, as `catalog.namespace.table`. A dot inside a name is
+        /// written `\.`.
+        table: TableRef,
     },
 
     /// Execute maintenance.
@@ -177,7 +188,8 @@ enum Command {
         #[arg(long)]
         max_cycles: Option<u64>,
 
-        /// Serve `/metrics`, `/health` and `/events` on this address.
+        /// Serve `/metrics`, `/health` and `/status` on this address, and
+        /// `/events` with `--events`.
         #[cfg(feature = "metrics")]
         #[arg(long, env = "BERGMAN_LISTEN_ADDR", visible_alias = "metrics-addr")]
         listen: Option<std::net::SocketAddr>,
@@ -216,11 +228,11 @@ enum Command {
     ///
     /// Reads the daemon's `/status`; needs no configuration file and no
     /// credentials, so it works from a laptop pointed at a pod. Exits 2 when
-    /// a table has a failed or refused operation, or the last cycle failed —
+    /// a table has a failed or refused operation or could not be examined —
     /// the same contract as `bergman run`, so a check can rely on it.
     #[cfg(feature = "metrics")]
     Status {
-        /// The daemon's `--listen` address.
+        /// The daemon's `--listen` address: `host:port`, or a URL.
         #[arg(
             long,
             env = "BERGMAN_DAEMON_URL",
@@ -243,8 +255,9 @@ enum PolicyCommand {
 
     /// Show the effective policy for a table, and where each value came from.
     Explain {
-        /// The table, as `catalog.namespace.table`.
-        table: String,
+        /// The table, as `catalog.namespace.table`. A dot inside a name is
+        /// written `\.`.
+        table: TableRef,
     },
 
     /// List which tables each rule matches.
@@ -254,7 +267,7 @@ enum PolicyCommand {
 /// Run the CLI.
 pub async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing(&cli.log);
+    init_tracing(&cli.log)?;
 
     // Asking a daemon needs neither its configuration nor its credentials.
     #[cfg(feature = "metrics")]
@@ -274,8 +287,14 @@ pub async fn main() -> Result<()> {
         return lint(&config, cli.format);
     }
 
+    // Only what changes something is audited, so a read-only command does not
+    // need the file, or the right to write it.
+    let writes = matches!(
+        cli.command,
+        Command::Run { dry_run: false, .. } | Command::Daemon { .. }
+    );
     let mut observers = Observers::new();
-    if let Some(path) = &cli.audit_log {
+    if let Some(path) = cli.audit_log.as_ref().filter(|_| writes) {
         observers = observers.with(Arc::new(AuditObserver::new(JsonlSink::open(path)?)));
     }
 
@@ -314,7 +333,7 @@ pub async fn main() -> Result<()> {
         }
 
         Command::Why { table } => {
-            let why = bergman.why(&parse_table_ref(&table)?).await?;
+            let why = bergman.why(&table).await?;
             render::why(&why, cli.format)
         }
 
@@ -328,7 +347,7 @@ pub async fn main() -> Result<()> {
             if dry_run {
                 return render::plan(&plan, cli.format);
             }
-            let report = bergman.run(&plan).await?;
+            let report = bergman.run(&plan).await;
             render::report(&report, cli.format)?;
 
             // A failure inside a run is not a failure of the run — other
@@ -352,6 +371,17 @@ pub async fn main() -> Result<()> {
             #[cfg(feature = "metrics")]
             events_token_env,
         } => {
+            // Bound before anything runs, so a port in use is an error at
+            // startup rather than a daemon nobody can scrape.
+            #[cfg(feature = "metrics")]
+            let listener = match listen {
+                Some(addr) => Some(crate::obs::listen(addr).await?),
+                None => None,
+            };
+
+            #[cfg(feature = "metrics")]
+            let catalogs: Vec<String> = bergman.catalogs().map(str::to_string).collect();
+
             let daemon = crate::sched::Daemon::new(
                 Arc::new(bergman),
                 crate::sched::DaemonConfig {
@@ -362,16 +392,28 @@ pub async fn main() -> Result<()> {
 
             #[cfg(feature = "metrics")]
             let event_token = match &events_token_env {
-                Some(var) => Some(crate::obs::EventToken::new(std::env::var(var).map_err(
-                    |_| Error::config(format!("--events-token-env names ${var}, which is not set")),
-                )?)),
+                Some(var) => Some(crate::obs::EventToken::new(
+                    std::env::var(var)
+                        .ok()
+                        .filter(|token| !token.is_empty())
+                        .ok_or_else(|| {
+                            Error::config(format!(
+                                "--events-token-env names ${var}, which is not set or is empty"
+                            ))
+                        })?,
+                )?),
                 None => None,
             };
 
             #[cfg(feature = "metrics")]
-            let (sender, stream) = if events {
-                let (sender, stream) = crate::sched::channel(debounce);
-                (Some(sender), Some(stream))
+            let (endpoint, stream) = if events {
+                let (events, stream) = crate::sched::channel(debounce);
+                let endpoint = crate::obs::EventEndpoint {
+                    events,
+                    catalogs,
+                    token: event_token,
+                };
+                (Some(endpoint), Some(stream))
             } else {
                 (None, None)
             };
@@ -382,19 +424,13 @@ pub async fn main() -> Result<()> {
             // signal. An endpoint that outlived the work it describes would keep
             // a pod "ready" after it stopped maintaining anything.
             #[cfg(feature = "metrics")]
-            let server = listen.map(|addr| {
+            let server = listener.map(|listener| {
                 let metrics = Arc::clone(&metrics);
                 let status = daemon.status();
                 tokio::spawn(async move {
-                    if let Err(e) = crate::obs::serve(
-                        addr,
-                        metrics,
-                        status,
-                        sender,
-                        event_token,
-                        shutdown_signal(),
-                    )
-                    .await
+                    if let Err(e) =
+                        crate::obs::serve(listener, metrics, status, endpoint, shutdown_signal())
+                            .await
                     {
                         eprintln!("bergman: {e}");
                     }
@@ -404,31 +440,18 @@ pub async fn main() -> Result<()> {
             let format = cli.format;
             let completed = daemon
                 .run_with_events(
-                    |cycle| match cycle.outcome {
-                        Ok(report) => {
-                            // Rendered as it happens rather than accumulated:
-                            // a daemon whose output only appears at shutdown is
-                            // a daemon nobody can watch.
-                            if let Err(e) = render::report(&report, format) {
-                                eprintln!("bergman: {e}");
-                            }
-                            tracing::info!(
-                                cycle = cycle.number,
-                                trigger = %cycle.trigger,
-                                "cycle finished"
-                            );
-                        }
-                        Err(e) => {
-                            // One failed cycle does not stop the daemon: the
-                            // catalog may simply have been unreachable, and the
-                            // next cycle is the retry.
-                            tracing::error!(
-                                cycle = cycle.number,
-                                trigger = %cycle.trigger,
-                                error = %e,
-                                "cycle failed"
-                            );
-                        }
+                    |cycle| {
+                        #[cfg(feature = "metrics")]
+                        metrics.cycle_finished(&cycle.report);
+                        // Rendered as it happens rather than accumulated: a
+                        // daemon whose output only appears at shutdown is a
+                        // daemon nobody can watch.
+                        render::cycle(&cycle.report, format);
+                        tracing::info!(
+                            cycle = cycle.number,
+                            trigger = %cycle.trigger,
+                            "cycle finished"
+                        );
                     },
                     stream,
                     shutdown_signal(),
@@ -445,7 +468,7 @@ pub async fn main() -> Result<()> {
         }
 
         Command::Policy(PolicyCommand::Explain { table }) => {
-            let explanation = bergman.explain(&parse_table_ref(&table)?).await?;
+            let explanation = bergman.explain(&table).await?;
             render::explain(&explanation, cli.format)
         }
 
@@ -488,7 +511,7 @@ async fn plan_for(
     let mut plan = match pattern {
         Some(pattern) if rewrite_all => bergman.plan_rewriting_all(pattern).await?,
         Some(pattern) => bergman.plan_matching(pattern).await?,
-        None => bergman.plan().await?,
+        None => bergman.plan().await,
     };
 
     if !only.is_empty() {
@@ -501,7 +524,12 @@ async fn plan_for(
 /// Read a daemon's `/status`.
 #[cfg(feature = "metrics")]
 async fn fetch_status(daemon: &str) -> Result<crate::sched::DaemonStatus> {
-    let url = format!("{}/status", daemon.trim_end_matches('/'));
+    let scheme = if daemon.contains("://") {
+        ""
+    } else {
+        "http://"
+    };
+    let url = format!("{scheme}{}/status", daemon.trim_end_matches('/'));
     let unreachable = |e: reqwest::Error| {
         Error::config(format!(
             "cannot read {url}: {e} — is the daemon running with --listen?"
@@ -520,28 +548,45 @@ async fn fetch_status(daemon: &str) -> Result<crate::sched::DaemonStatus> {
 }
 
 fn lint(config: &Config, format: Format) -> Result<()> {
-    for catalog in &config.catalogs {
-        catalog.validate()?;
-    }
-    let policy = crate::policy::Policy::compile(config)?;
-
-    let patterns: Vec<&str> = policy.patterns().collect();
+    let policy = config.validate()?;
+    let rules = policy.patterns().count();
+    let warnings: Vec<String> = config
+        .rules_without_a_catalog()
+        .map(|rule| format!("rule \"{rule}\" names no configured catalog, so it matches nothing"))
+        .collect();
     match format {
-        Format::Json => println!(
+        Format::Json => outln!(
             "{}",
             serde_json::json!({
                 "ok": true,
                 "catalogs": config.catalogs.len(),
-                "rules": patterns.len(),
+                "rules": rules,
+                "warnings": warnings,
             })
         ),
-        Format::Text => println!(
+        Format::Text => outln!(
             "ok: {}, {}",
-            plural(config.catalogs.len(), "catalog"),
-            plural(patterns.len(), "rule")
+            crate::util::plural(config.catalogs.len(), "catalog"),
+            crate::util::plural(rules, "rule")
         ),
     }
+    if format == Format::Text {
+        for warning in &warnings {
+            outln!("warning: {warning}");
+        }
+    }
     Ok(())
+}
+
+fn emit(text: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Err(e) = std::io::stdout().write_fmt(text) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("bergman: cannot write to standard output: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// Resolve when the process is asked to stop.
@@ -578,40 +623,31 @@ fn parse_duration(raw: &str) -> std::result::Result<std::time::Duration, String>
     humantime::parse_duration(raw).map_err(|e| format!("{raw:?} is not a duration: {e}"))
 }
 
-/// `1 catalog`, `2 catalogs`.
-fn plural(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("{n} {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
-}
-
-/// Parse `catalog.namespace…​.table`.
-fn parse_table_ref(input: &str) -> Result<TableRef> {
-    let parts: Vec<&str> = input.split('.').collect();
-    if parts.len() < 3 {
-        return Err(Error::config(format!(
-            "{input:?} is not a table reference; expected catalog.namespace.table"
-        )));
-    }
-    Ok(TableRef::new(
-        parts[0],
-        parts[1..parts.len() - 1].to_vec(),
-        parts[parts.len() - 1],
-    ))
-}
-
-fn init_tracing(level: &str) {
+fn init_tracing(level: &str) -> Result<()> {
     use tracing_subscriber::EnvFilter;
+
+    // A bare word that is no level is a valid *target* to the filter, so
+    // `--log wran` would turn logging off instead of being an error.
+    let known = |part: &str| {
+        part.contains('=')
+            || part
+                .parse::<tracing_subscriber::filter::LevelFilter>()
+                .is_ok()
+    };
+    let filter = level
+        .split(',')
+        .all(|part| known(part.trim()))
+        .then(|| EnvFilter::try_new(level).ok())
+        .flatten()
+        .ok_or_else(|| Error::config(format!("--log {level:?} is not a log level")))?;
 
     // Logs go to stderr so that `--format json` on stdout stays machine-
     // readable however noisy the log level is.
-    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -620,10 +656,17 @@ mod tests {
 
     #[test]
     fn table_references_split_into_catalog_namespace_and_name() {
-        let t = parse_table_ref("prod.analytics.web.events").unwrap();
+        let t = "prod.analytics.web.events".parse::<TableRef>().unwrap();
         assert_eq!(t.catalog, "prod");
         assert_eq!(t.namespace, vec!["analytics", "web"]);
         assert_eq!(t.name, "events");
+    }
+
+    #[test]
+    fn a_misspelled_log_level_is_an_error() {
+        assert!(init_tracing("wran").is_err());
+        assert!(init_tracing("warn,bergman=debug").is_ok());
+        assert!(init_tracing("WARN").is_ok());
     }
 
     #[test]
@@ -631,8 +674,8 @@ mod tests {
         // `prod.events` is ambiguous: Bergman cannot tell a catalog-and-table
         // from a namespace-and-table, and guessing would send the request to
         // the wrong place.
-        assert!(parse_table_ref("prod.events").is_err());
-        assert!(parse_table_ref("events").is_err());
+        assert!("prod.events".parse::<TableRef>().is_err());
+        assert!("events".parse::<TableRef>().is_err());
     }
 
     #[test]
@@ -722,13 +765,6 @@ mod tests {
             std::time::Duration::from_secs(3600)
         );
         assert!(parse_duration("soon").is_err());
-    }
-
-    #[test]
-    fn counts_read_as_english() {
-        assert_eq!(plural(1, "catalog"), "1 catalog");
-        assert_eq!(plural(0, "rule"), "0 rules");
-        assert_eq!(plural(3, "rule"), "3 rules");
     }
 
     #[test]

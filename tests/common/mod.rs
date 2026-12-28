@@ -37,6 +37,7 @@ use arrow::array::{Int32Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 
 /// A table in a temporary directory, plus the committer that maintains it.
+#[derive(Debug)]
 pub struct TestTable {
     pub dir: tempfile::TempDir,
     pub ident: TableIdent,
@@ -291,9 +292,17 @@ impl TestTable {
         }
     }
 
-    /// Write one Parquet data file holding these rows.
+    /// Write one Parquet data file holding these rows, null in every partition
+    /// field the table has.
     pub async fn write_data_file(&self, rows: &[(i32, &str)]) -> Result<DataFile> {
-        self.write_data_file_into(rows, None).await
+        let table = self.table();
+        let metadata = table.metadata();
+        let spec = metadata.default_partition_spec().as_ref().clone();
+        let nulls = iceberg::spec::Struct::from_iter(spec.fields().iter().map(|_| None));
+        let key = (!spec.fields().is_empty()).then(|| {
+            iceberg::spec::PartitionKey::new(spec, metadata.current_schema().clone(), nulls)
+        });
+        self.write_data_file_into(rows, key).await
     }
 
     /// The same, into a named partition value.
@@ -566,20 +575,20 @@ impl TestTable {
             return self.append_as_a_writer_would(files, Vec::new()).await;
         }
 
-        use bergman::commit::{BranchRetention, RewriteFiles, SnapshotProducer};
-
-        let table = self.table();
-        let retention = BranchRetention::load(&table).await?;
-        let producer = SnapshotProducer::new(&table, retention);
-        let rewrite = RewriteFiles {
+        self.rewrite(&bergman::commit::RewriteFiles {
             removed: Vec::new(),
             added: files,
-        };
+        })
+        .await
+    }
 
-        let (requirements, updates) = producer
-            .rewrite_files(&rewrite)
+    /// Commit a rewrite through Bergman's own producer.
+    pub async fn rewrite(&self, rewrite: &bergman::commit::RewriteFiles) -> Result<()> {
+        let table = self.table();
+        let (requirements, updates) = bergman::commit::SnapshotProducer::new(&table, 8)
+            .rewrite_files(rewrite)
             .await?
-            .expect("an append changes something");
+            .expect("a rewrite changes something");
 
         self.committer
             .commit(&self.ident, requirements, updates, fixture_ctx())
@@ -828,6 +837,9 @@ pub struct InMemoryCommitter {
     /// When set, the next commit's answer is lost: `Some(true)` after it was
     /// applied, `Some(false)` without it being applied.
     pub lose_next_answer: Mutex<Option<bool>>,
+    /// When set, the next commit is applied and answered as a conflict: what a
+    /// request that was sent twice is told the second time.
+    pub conflict_after_applying: Mutex<bool>,
 }
 
 impl InMemoryCommitter {
@@ -839,11 +851,28 @@ impl InMemoryCommitter {
             fail_next_as_conflict: Mutex::new(false),
             always_conflict: Mutex::new(false),
             lose_next_answer: Mutex::new(None),
+            conflict_after_applying: Mutex::new(false),
         }
     }
 
     pub fn metadata(&self) -> TableMetadata {
         self.metadata.lock().unwrap().clone()
+    }
+
+    /// Date the oldest `count` snapshots `by` earlier, as if the table had been
+    /// written over that time.
+    pub fn age_snapshots(&self, count: usize, by: chrono::Duration) {
+        let mut metadata = self.metadata.lock().unwrap();
+        let mut json = serde_json::to_value(&*metadata).unwrap();
+        for list in ["snapshots", "snapshot-log"] {
+            let entries = json[list].as_array_mut().unwrap();
+            entries.sort_by_key(|entry| entry["timestamp-ms"].as_i64());
+            for entry in entries.iter_mut().take(count) {
+                let at = entry["timestamp-ms"].as_i64().unwrap();
+                entry["timestamp-ms"] = (at - by.num_milliseconds()).into();
+            }
+        }
+        *metadata = serde_json::from_value(json).unwrap();
     }
 
     pub fn commit_count(&self) -> usize {
@@ -907,6 +936,12 @@ impl TableCommitter for InMemoryCommitter {
         *self.commits.lock().unwrap() += 1;
         if lost.is_some() {
             return unanswered();
+        }
+        if std::mem::replace(&mut *self.conflict_after_applying.lock().unwrap(), false) {
+            return Err(Error::CommitConflict {
+                table: ident.to_string(),
+                detail: "main has moved".into(),
+            });
         }
         Ok(())
     }
@@ -1170,6 +1205,7 @@ pub fn op_env<'a>(
         ctx,
         now: chrono::Utc::now(),
         max_deletes_per_run: 100_000,
+        deadline: None,
     }
 }
 
@@ -1576,4 +1612,52 @@ pub fn with_path(file: &DataFile, path: &str) -> DataFile {
         .partition_spec_id(0)
         .build()
         .expect("data file")
+}
+
+/// The files a writer that planned on snapshot `since` learns were removed
+/// meanwhile.
+///
+/// The rule Java's `MergingSnapshotProducer.validateDataFilesExist` applies
+/// before Spark commits a position delete: in the manifests that newer snapshots
+/// added, an entry one of them marked deleted. A file that is merely missing
+/// from the new snapshot is not noticed, and the delete is committed against it.
+pub async fn removed_since(table: &Table, since: i64) -> Result<Vec<String>> {
+    use iceberg::spec::{ManifestList, ManifestStatus, Operation};
+    use std::collections::HashSet;
+
+    let metadata = table.metadata();
+    let mut newer = Vec::new();
+    let mut next = metadata.current_snapshot().cloned();
+    while let Some(snapshot) = next.filter(|s| s.snapshot_id() != since) {
+        next = snapshot
+            .parent_snapshot_id()
+            .and_then(|id| metadata.snapshot_by_id(id).cloned());
+        newer.push(snapshot);
+    }
+    let ids: HashSet<i64> = newer.iter().map(|s| s.snapshot_id()).collect();
+
+    let mut removed = Vec::new();
+    for snapshot in newer
+        .iter()
+        .filter(|s| s.summary().operation != Operation::Append)
+    {
+        let list = table.file_io().new_input(snapshot.manifest_list())?;
+        let list =
+            ManifestList::parse_with_version(&list.read().await?, metadata.format_version())?;
+        for manifest in list.entries() {
+            if !ids.contains(&manifest.added_snapshot_id) {
+                continue;
+            }
+            for entry in table.manifest_reader().read(manifest).await?.entries() {
+                if entry.status() == ManifestStatus::Deleted
+                    && entry.snapshot_id().is_some_and(|id| ids.contains(&id))
+                {
+                    removed.push(entry.file_path().to_string());
+                }
+            }
+        }
+    }
+    removed.sort();
+    removed.dedup();
+    Ok(removed)
 }

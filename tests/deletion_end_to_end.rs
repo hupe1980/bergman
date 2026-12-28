@@ -312,7 +312,7 @@ async fn a_table_living_inside_this_one_is_detected_from_the_listing_alone() {
         .expect_err("a scan that would eat a nested table must be refused");
 
     assert!(err.to_string().contains("/sub"), "got: {err}");
-    assert!(err.to_string().contains("lives inside"), "got: {err}");
+    assert!(err.to_string().contains("lives in this"), "got: {err}");
 
     // And nothing was deleted on the way to that conclusion.
     assert!(

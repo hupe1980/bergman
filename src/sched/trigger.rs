@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::policy::{Cadence, Policy};
 
 /// Why a cycle ran.
@@ -67,25 +67,29 @@ enum Recurrence {
 }
 
 impl Recurrence {
-    /// `None` for a schedule with no future occurrence — `0 0 30 2 *`, say. It
-    /// never fires, which is what the operator wrote.
-    fn after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    /// The next occurrence, or the end of the calendar when there is none.
+    fn after(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         match self {
-            Self::Every(interval) => Some(
-                now.checked_add_signed(*interval)
-                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
-            ),
+            Self::Every(interval) => now.checked_add_signed(*interval),
             Self::Cron(schedule) => schedule.after(&now).next(),
         }
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
     }
 }
 
 impl Timetable {
-    /// The cadences a policy asks for, first due after `now`.
+    /// The cadences a policy asks for: a schedule first due at its next
+    /// occurrence, the interval at once. A daemon restarted more often than its
+    /// interval would otherwise never do anything.
     ///
     /// The interval is on it only when some table follows it, or when nothing
     /// else would ever wake the daemon.
     pub fn new(policy: &Policy, interval: Duration, now: DateTime<Utc>) -> Result<Self> {
+        if interval.is_zero() {
+            return Err(Error::config(
+                "the interval is 0, which would evaluate every table in a loop without a pause",
+            ));
+        }
         let every = || {
             Recurrence::Every(chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX))
         };
@@ -97,20 +101,20 @@ impl Timetable {
                     Recurrence::Cron(Box::new(crate::policy::parse_schedule(expression)?))
                 }
             };
-            if let Some(due) = recurrence.after(now) {
-                entries.push(Entry {
-                    cadence,
-                    recurrence,
-                    due,
-                });
-            }
+            entries.push(Entry {
+                due: match cadence {
+                    Cadence::Interval => now,
+                    Cadence::Cron(_) => recurrence.after(now),
+                },
+                cadence,
+                recurrence,
+            });
         }
         if entries.is_empty() {
-            let recurrence = every();
             entries.push(Entry {
                 cadence: Cadence::Interval,
-                due: recurrence.after(now).unwrap_or(DateTime::<Utc>::MAX_UTC),
-                recurrence,
+                recurrence: every(),
+                due: now,
             });
         }
         Ok(Self { entries })
@@ -141,10 +145,7 @@ impl Timetable {
     pub fn take_due(&mut self, now: DateTime<Utc>) -> BTreeSet<Cadence> {
         let due = self.due_by(now);
         for entry in self.entries.iter_mut().filter(|e| e.due <= now) {
-            entry.due = entry
-                .recurrence
-                .after(now)
-                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            entry.due = entry.recurrence.after(now);
         }
         due
     }
@@ -179,6 +180,9 @@ mod tests {
     fn with_no_schedules_the_interval_governs() {
         let mut t =
             Timetable::new(&policy("[[rules]]\nmatch = \"prod.**\"\n"), HOUR, at(0, 0)).unwrap();
+        // The first evaluation is at once: a daemon restarted more often than
+        // its interval would otherwise never do anything.
+        assert_eq!(t.take_due(at(0, 0)), set([Cadence::Interval]));
         assert_eq!(t.next_due(), at(1, 0));
         assert!(t.take_due(at(0, 59)).is_empty());
         assert_eq!(t.take_due(at(1, 0)), set([Cadence::Interval]));
@@ -186,12 +190,20 @@ mod tests {
     }
 
     #[test]
+    fn an_interval_of_zero_is_refused() {
+        let p = policy("[[rules]]\nmatch = \"prod.**\"\n");
+        assert!(Timetable::new(&p, Duration::ZERO, at(0, 0)).is_err());
+        assert!(Timetable::new(&p, Duration::from_millis(1), at(0, 0)).is_ok());
+    }
+
+    #[test]
     fn a_due_time_does_not_move_until_it_is_taken() {
         // The daemon asks again on every commit notification. A countdown from
         // `now` would restart each time, and a busy table would keep the
         // periodic sweep from ever running.
-        let t =
+        let mut t =
             Timetable::new(&policy("[[rules]]\nmatch = \"prod.**\"\n"), HOUR, at(0, 0)).unwrap();
+        t.take_due(at(0, 0));
         for minute in 0..59 {
             assert!(t.due_by(at(0, minute)).is_empty());
             assert_eq!(t.next_due(), at(1, 0));
@@ -232,7 +244,7 @@ mod tests {
         // With nothing maintained there is no other cadence, and a daemon that
         // could never wake would look like one that had hung.
         let t = Timetable::new(&policy(""), HOUR, at(1, 0)).unwrap();
-        assert_eq!(t.next_due(), at(2, 0));
+        assert_eq!(t.next_due(), at(1, 0));
     }
 
     #[test]

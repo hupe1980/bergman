@@ -10,42 +10,19 @@ all-features = true
 version = 2
 yanked = "deny"
 
-# Every entry here is a transitive advisory Bergman cannot resolve by updating,
-# with the reason it is nonetheless acceptable *for this consumer*. An empty
-# justification is not allowed to appear in this list: an ignore with no
-# argument is a suppressed alarm.
+# Transitive advisories without a fixed version, each with the reason it is
+# acceptable here.
 ignore = [
-    # `paste` is archived and unmaintained. It is a proc-macro used at build
-    # time by `parquet`, has no runtime presence and no vulnerability — the
-    # advisory is a maintenance signal, and the fix belongs upstream in arrow-rs.
+    # A build-time proc-macro of `parquet`.
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; build-time proc-macro pulled in by parquet, no vulnerability" },
 
-    # `rsa` 0.9, Marvin timing sidechannel. **No patched version exists** — this
-    # is the well-known unavoidable one in the Rust cloud-credential stack.
-    #
-    # It arrives via `reqsign`, which uses RSA to sign service-account
-    # assertions for GCS and Azure. Recovering a key needs an attacker who can
-    # drive many operations against it and measure their timing precisely; the
-    # only counterparty here is the cloud provider's own IAM endpoint, reached
-    # over verified TLS. A deployment using catalog-vended credentials
-    # (recommended, and the one Bergman is designed for) does not reach this
-    # code at all, and one using instance roles or IRSA does not either.
+    # `reqsign` signs service-account assertions for GCS and Azure with it. The only
+    # counterparty is the cloud provider's own endpoint over TLS; vended credentials,
+    # instance roles and IRSA never reach this code.
     { id = "RUSTSEC-2023-0071", reason = "rsa Marvin sidechannel; no fixed version; reached only via reqsign service-account signing for GCS/Azure" },
 
-    # `chrono`, `chrono-tz` and `humantime` are marked unmaintained, with no
-    # patched version and no vulnerability — maintenance signals, like `paste`.
-    #
-    # None of them can be removed from here. `chrono` is in the public API of
-    # arrow, parquet, datafusion, iceberg and object_store; `chrono-tz` arrives
-    # through arrow-array and datafusion-functions; `humantime` through
-    # object_store. Moving Bergman's own uses to another time crate would clear
-    # none of the three. The fix belongs upstream, in that stack's choice of
-    # time crate.
-    #
-    # The `humantime` advisory gives as its reason that the crate wraps chrono.
-    # Version 2.4.0 has no dependencies at all (`cargo tree -p humantime`), so
-    # it inherits nothing from chrono; it is ignored on the same footing as the
-    # other two, not because of that claim.
+    # Maintenance signals. All three stay in the tree through arrow, datafusion,
+    # iceberg and object_store whatever Bergman itself uses.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no fixed version, no vulnerability; in the public API of arrow, datafusion and iceberg" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; no fixed version, no vulnerability; pulled in by arrow-array and datafusion-functions" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; no fixed version, no vulnerability; pulled in by object_store" },
@@ -53,9 +30,7 @@ ignore = [
 
 [licenses]
 version = 2
-# Bergman is Apache-2.0 OR MIT, so the dependency tree must stay compatible
-# with both. Permissive licences only — nothing copyleft, and nothing that
-# would surprise someone vendoring the binary.
+# Permissive licences only, compatible with both of Bergman's.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -68,13 +43,9 @@ allow = [
     "Zlib",
     "CC0-1.0",
     "BSL-1.0",
-    # `webpki-root-certs`, via `rustls-platform-verifier`. A permissive data
-    # licence, and the crate it covers is a bundle of root certificates rather
-    # than code.
+    # `webpki-root-certs`: a bundle of root certificates.
     "CDLA-Permissive-2.0",
-    # `libbz2-rs-sys`, via `bzip2` ← `async-compression` ← `datafusion`. The
-    # bzip2 licence: BSD-style, permissive, and compatible with both of
-    # Bergman's.
+    # `libbz2-rs-sys`, through datafusion: BSD-style.
     "bzip2-1.0.6",
 ]
 confidence-threshold = 0.9
@@ -85,19 +56,14 @@ wildcards = "deny"
 highlight = "all"
 
 deny = [
-    # TLS is rustls throughout. A native-tls dependency creeping in would mean
-    # the static musl build stops being static, which is one of the reasons to
-    # write this in Rust at all.
+    # rustls only, so the musl build stays static.
     { name = "openssl" },
     { name = "openssl-sys" },
     { name = "native-tls" },
 ]
 
 skip-tree = [
-    # The AWS and OpenDAL trees pull in overlapping versions of small utility
-    # crates on their own schedule. Nothing here can fix that, and failing the
-    # build over it would mean pinning transitive dependencies Bergman does not
-    # own.
+    # Overlapping versions of small crates that Bergman does not own.
     { name = "opendal" },
 ]
 

@@ -61,7 +61,7 @@ min_interval = "24h"    # between two scans of one table, within one process
 [defaults.compaction]
 # enabled = true                 # off by default: it rewrites data
 # target_file_size = 536870912   # else write.target-file-size-bytes, else 512 MiB
-# max_sort_memory = 1073741824   # 1 GiB; sorts and joins spill beyond it
+# max_sort_memory = 1073741824   # 1 GiB; sorts spill beyond it, delete keys must fit
 
 # Files are packed into groups within these two bounds. Each group commits on
 # its own, so a lost commit costs one group.

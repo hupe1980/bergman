@@ -6,7 +6,9 @@
 - Iceberg format v1, v2 and v3, Parquet data files only.
 - Refused, with the reason named: encrypted tables, partition-spec migrations, any branch but `main`, and deleting where `gc.enabled = false`.
 - Install: `brew install hupe1980/tap/bergman`, `cargo install bergman`, or `ghcr.io/hupe1980/bergman`.
-- `bergman inspect`, `plan`, `why` and `policy` only read. `bergman run` and `bergman daemon` write.
+- `bergman inspect` shows what is wrong with each table, `plan` what maintenance would do, `why TABLE` why nothing happens, `policy explain TABLE` where each setting comes from. All of them only read.
+- `bergman run` does one cycle and exits, for cron. `bergman daemon` follows schedules and commit events.
+- Only metadata-only snapshot expiration is on by default. Compaction, manifest rewriting and every file deletion are opt-in.
 
 ## Docs
 

@@ -24,11 +24,12 @@
 
 mod auth;
 pub(crate) mod rest;
-mod snapshot;
+pub(crate) mod snapshot;
+pub(crate) mod transaction;
 
 pub use auth::{Credential, TokenSource};
 pub use rest::{RestCommitter, http_client};
-pub use snapshot::{BranchRetention, FileRef, RewriteFiles, SnapshotProducer};
+pub use snapshot::{FileRef, RewriteFiles, SnapshotProducer};
 
 use async_trait::async_trait;
 use iceberg::{TableIdent, TableRequirement, TableUpdate};

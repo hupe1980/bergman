@@ -2,7 +2,7 @@
 //!
 //! Assembled from upstream's public writers; see [`super`] for why delivery is
 //! separate. The output is a `replace` snapshot — the same rows, in different
-//! files. Five invariants govern it, and breaking one loses or corrupts data:
+//! files. Six invariants govern it, and breaking one loses or corrupts data:
 //!
 //! 1. **Every live file not being removed is carried forward.**
 //! 2. **A carried-forward file keeps its own sequence number and snapshot id.**
@@ -19,13 +19,19 @@
 //! 5. **A v3 row keeps its lineage.** An added v3 data file must carry it as
 //!    physical columns, and the snapshot claims exactly the row range its
 //!    manifest list assigned.
+//! 6. **A removed file leaves an entry that says so.** Before it commits a
+//!    position delete, a writer looks in the snapshots that landed meanwhile for
+//!    entries marked *deleted*. A file merely missing from the new manifests goes
+//!    unnoticed, the delete lands on a file nobody reads, and its rows come back.
 
 use std::collections::{HashMap, HashSet};
 
+use futures::stream::{self, StreamExt, TryStreamExt};
+use iceberg::io::{FileIO, OutputFile};
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType,
-    ManifestEntry, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
-    Operation, PartitionSpec, Snapshot, SnapshotRetention, Summary,
+    ManifestEntry, ManifestEntryRef, ManifestFile, ManifestListWriter, ManifestWriter,
+    ManifestWriterBuilder, Operation, PartitionSpec, Snapshot, SnapshotRetention, Summary,
 };
 use iceberg::table::Table;
 use iceberg::{TableRequirement, TableUpdate};
@@ -128,112 +134,34 @@ impl RewriteFiles {
     }
 }
 
-/// The retention a branch carries, read from the table's own metadata file.
-///
-/// Invariant 4 exists because the REST protocol has no "move this ref, keep its
-/// retention" update: `set-snapshot-ref` replaces the reference wholesale. A
-/// commit that sends no retention therefore erases whatever
-/// `ALTER TABLE … CREATE BRANCH main RETAIN …` configured — silently, and only
-/// visible the next time expiration runs.
-///
-/// Upstream keeps `TableMetadata::refs` `pub(crate)` and does not derive
-/// `Serialize`, so there is no accessor for it. The metadata file itself is a
-/// public, specified JSON document, and `SnapshotReference` is a public
-/// `Deserialize` type — so the retention is read from the document rather than
-/// guessed at.
-#[derive(Debug, Default, Clone)]
-pub struct BranchRetention {
-    main: Option<SnapshotRetention>,
-}
-
-impl BranchRetention {
-    /// Read the `main` branch's retention from a table's metadata file.
-    ///
-    /// A table whose metadata location is unknown, unreadable, or malformed
-    /// yields no retention, which is what a table that never configured any
-    /// also yields. Failing the commit instead would make an unreadable
-    /// optional field stop maintenance altogether.
-    pub async fn load(table: &Table) -> Result<Self> {
-        let Some(location) = table.metadata_location() else {
-            return Ok(Self::default());
-        };
-
-        let Ok(input) = table.file_io().new_input(location) else {
-            return Ok(Self::default());
-        };
-        let Ok(bytes) = input.read().await else {
-            tracing::debug!(
-                location,
-                "metadata file could not be read; committing without branch retention"
-            );
-            return Ok(Self::default());
-        };
-
-        /// Just the field this needs. Deserializing the whole document would
-        /// couple Bergman to every metadata field upstream adds.
-        #[derive(serde::Deserialize)]
-        struct Refs {
-            #[serde(default)]
-            refs: HashMap<String, iceberg::spec::SnapshotReference>,
-        }
-
-        match serde_json::from_slice::<Refs>(&bytes) {
-            Ok(parsed) => Ok(Self {
-                main: parsed
-                    .refs
-                    .get(MAIN_BRANCH)
-                    .map(|r| r.retention.clone())
-                    // Only a branch has retention worth carrying. A `main` that
-                    // somehow deserialized as a tag is malformed, and moving it
-                    // as a branch is the correct repair.
-                    .filter(|r| matches!(r, SnapshotRetention::Branch { .. })),
-            }),
-            Err(e) => {
-                tracing::debug!(%e, "metadata refs could not be parsed; committing without branch retention");
-                Ok(Self::default())
-            }
-        }
-    }
-
-    /// The retention to put on `main`, defaulting to "nothing configured".
-    fn main_or_default(&self) -> SnapshotRetention {
-        self.main.clone().unwrap_or(SnapshotRetention::Branch {
-            min_snapshots_to_keep: None,
-            max_snapshot_age_ms: None,
-            max_ref_age_ms: None,
-        })
-    }
-}
-
 /// One manifest of the parent snapshot, with its live entries.
 pub(crate) struct LoadedManifest {
     /// The manifest as the parent's manifest list records it, so an untouched
     /// manifest can be carried forward without being rewritten.
     pub file: ManifestFile,
-    /// Its entries, excluding ones a previous snapshot marked deleted.
-    pub entries: Vec<ManifestEntry>,
+    /// Its live entries. One that a previous snapshot marked deleted is history,
+    /// and carrying it forward would resurrect the file.
+    pub entries: Vec<ManifestEntryRef>,
 }
 
 /// Builds the manifests, manifest list and snapshot for a commit.
 pub struct SnapshotProducer<'a> {
     table: &'a Table,
     snapshot_id: i64,
-    retention: BranchRetention,
+    io_concurrency: usize,
 }
 
 impl<'a> SnapshotProducer<'a> {
-    /// Start producing a snapshot for a table.
-    ///
-    /// `retention` is what [`BranchRetention::load`] read for this table; see
-    /// invariant 4.
-    pub fn new(table: &'a Table, retention: BranchRetention) -> Self {
+    /// Start producing a snapshot for a table, reading up to `io_concurrency`
+    /// of its manifests at once.
+    pub fn new(table: &'a Table, io_concurrency: usize) -> Self {
         Self {
             table,
             // Random rather than sequential. Iceberg only requires uniqueness,
             // and a random id cannot collide with a concurrent writer's choice
             // the way `max + 1` can.
             snapshot_id: rand_snapshot_id(),
-            retention,
+            io_concurrency: io_concurrency.max(1),
         }
     }
 
@@ -282,7 +210,7 @@ impl<'a> SnapshotProducer<'a> {
         let live: HashSet<FileRef> = existing
             .iter()
             .flat_map(|m| m.entries.iter())
-            .map(FileRef::of_entry)
+            .map(|e| FileRef::of_entry(e))
             .collect();
         let missing = removed.difference(&live).count();
         if missing > 0 {
@@ -300,7 +228,7 @@ impl<'a> SnapshotProducer<'a> {
             return Ok(None);
         }
 
-        let counts = Counts::of(&existing, &removed, &rewrite.added);
+        let counts = Counts::of(&existing, &removed);
         let manifests = self
             .write_manifests(&existing, &removed, &rewrite.added)
             .await?;
@@ -359,6 +287,13 @@ impl<'a> SnapshotProducer<'a> {
             lowest_anywhere = Some(lowest_anywhere.unwrap_or(sequence).min(sequence));
         }
 
+        // The data files still in the table, for a delete that says which one it
+        // is for.
+        let live: HashSet<String> = entries()
+            .filter(|(_, e)| e.content_type() == DataContentType::Data)
+            .map(|(_, e)| normalize(e.file_path()))
+            .collect();
+
         // Identity, not path: a Puffin container can hold a dangling deletion
         // vector and a live one, and `dedup` on paths would collapse the two
         // into a single removal that takes both. See [`FileRef`].
@@ -380,6 +315,14 @@ impl<'a> SnapshotProducer<'a> {
             .filter(|(_, entry)| entry.data_file().file_format() != DataFileFormat::Puffin)
             .filter(|(_, entry)| !still_applied.contains(&normalize(entry.file_path())))
             .filter(|(spec_id, entry)| {
+                // A position delete for one named file dies with that file,
+                // however old the files beside it are. Only the field that
+                // names it counts: column bounds may be truncated.
+                if entry.content_type() == DataContentType::PositionDeletes
+                    && let Some(target) = entry.data_file().referenced_data_file()
+                {
+                    return !live.contains(&normalize(&target));
+                }
                 let whole_table = self
                     .table
                     .metadata()
@@ -410,11 +353,6 @@ impl<'a> SnapshotProducer<'a> {
             .entries()
             .iter()
             .any(|entry| entry.content == ManifestContentType::Deletes))
-    }
-
-    /// The id this producer will stamp on the snapshot it builds.
-    pub(crate) fn snapshot_id(&self) -> i64 {
-        self.snapshot_id
     }
 
     /// Refuse a table whose manifests Bergman cannot read, or cannot read back
@@ -522,6 +460,20 @@ impl<'a> SnapshotProducer<'a> {
             ));
         }
 
+        // Invariant 4: `set-snapshot-ref` replaces the whole reference, so the
+        // retention the table's owner configured has to be sent back with it.
+        let retention = match crate::catalog::read::refs(self.table)
+            .await?
+            .remove(MAIN_BRANCH)
+        {
+            Some(main) if main.is_branch() => main.retention,
+            _ => SnapshotRetention::Branch {
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        };
+
         let (manifest_list, row_range) = self.write_manifest_list(parent, manifests).await?;
 
         let builder = Snapshot::builder()
@@ -561,16 +513,9 @@ impl<'a> SnapshotProducer<'a> {
                 // Adding a snapshot without moving `main` leaves it
                 // unreachable: the operation would appear to succeed while
                 // changing nothing anyone can read.
-                //
-                // Invariant 4: the retention comes back from the table's own
-                // metadata, because this update *replaces* the reference and
-                // an omitted retention is an erased one.
                 TableUpdate::SetSnapshotRef {
                     ref_name: MAIN_BRANCH.to_string(),
-                    reference: iceberg::spec::SnapshotReference::new(
-                        self.snapshot_id,
-                        self.retention.main_or_default(),
-                    ),
+                    reference: iceberg::spec::SnapshotReference::new(self.snapshot_id, retention),
                 },
             ],
         ))
@@ -588,39 +533,32 @@ impl<'a> SnapshotProducer<'a> {
     ) -> Result<Vec<LoadedManifest>> {
         let manifest_list = crate::catalog::read::manifest_list(self.table, parent).await?;
 
-        let mut loaded = Vec::with_capacity(manifest_list.entries().len());
-        for manifest_file in manifest_list.entries() {
-            let manifest = crate::catalog::read::manifest(self.table, manifest_file).await?;
-
-            let entries: Vec<ManifestEntry> = manifest
-                .entries()
-                .iter()
-                // `Deleted` entries describe files a previous snapshot removed.
-                // They are history, not content, and carrying them forward
-                // would resurrect files this table no longer has.
-                .filter(|e| e.status() != ManifestStatus::Deleted)
-                .map(|e| e.as_ref().clone())
-                .collect();
-
-            loaded.push(LoadedManifest {
-                file: manifest_file.clone(),
-                entries,
-            });
-        }
-        Ok(loaded)
+        // In the list's order, which is commit order.
+        stream::iter(manifest_list.entries())
+            .map(|file| async move {
+                let (entries, _) = crate::catalog::read::manifest(self.table, file)
+                    .await?
+                    .into_parts();
+                Ok(LoadedManifest {
+                    file: file.clone(),
+                    entries: entries.into_iter().filter(|e| e.is_alive()).collect(),
+                })
+            })
+            .buffered(self.io_concurrency)
+            .try_collect()
+            .await
     }
 
     /// Build the new snapshot's manifest set.
     ///
     /// A manifest none of whose files are being removed is **carried by
-    /// reference**: its bytes are not read again and not rewritten, only its
-    /// entry in the new manifest list. Only the manifests that actually lost a
-    /// file are rebuilt, plus one new manifest for the added files.
+    /// reference**: its bytes are not written again, only its entry in the new
+    /// manifest list. Only the manifests that lost a file are rebuilt, plus one
+    /// new manifest for the added files.
     ///
     /// Rewriting every manifest instead would be correct but ruinous: a
     /// hundred-thousand-file table would have its whole metadata rewritten to
-    /// compact one partition, and the result would be a single enormous
-    /// manifest rather than the target-sized ones the table asked for.
+    /// compact one partition.
     async fn write_manifests(
         &self,
         existing: &[LoadedManifest],
@@ -628,100 +566,53 @@ impl<'a> SnapshotProducer<'a> {
         added: &[DataFile],
     ) -> Result<Vec<ManifestFile>> {
         let metadata = self.table.metadata();
-        let schema = metadata.current_schema().clone();
-        let format_version = metadata.format_version();
-
         let mut manifests = Vec::new();
 
         for loaded in existing {
-            let touched = loaded
-                .entries
-                .iter()
-                .any(|entry| removed.contains(&FileRef::of_entry(entry)));
-
-            if !touched {
+            // Only the record of what an earlier snapshot removed. It served
+            // the writers that planned before that snapshot, and is in its
+            // manifest list still.
+            if loaded.entries.is_empty() {
+                continue;
+            }
+            let is_removed = |entry: &ManifestEntry| removed.contains(&FileRef::of_entry(entry));
+            if !loaded.entries.iter().any(|entry| is_removed(entry)) {
                 manifests.push(loaded.file.clone());
                 continue;
             }
 
-            let survivors: Vec<&ManifestEntry> = loaded
-                .entries
-                .iter()
-                .filter(|entry| !removed.contains(&FileRef::of_entry(entry)))
-                .collect();
-
-            // A manifest whose every file was removed simply disappears.
-            if survivors.is_empty() {
-                continue;
-            }
-
-            // Invariant 3. The manifest is rebuilt under the spec it was
-            // written under, not the table's current one: every surviving
-            // entry's partition tuple was produced by that spec and means
-            // nothing against any other.
-            let spec = self.spec_for(loaded.file.partition_spec_id)?;
-            let is_delete_manifest = loaded.file.content == ManifestContentType::Deletes;
-            let output =
-                self.new_manifest_output(if is_delete_manifest { "delete" } else { "data" })?;
-            let builder =
-                ManifestWriterBuilder::new(output, Some(self.snapshot_id), schema.clone(), spec);
-            let mut writer = match (is_delete_manifest, format_version) {
-                (false, FormatVersion::V1) => builder.build_v1(),
-                (false, FormatVersion::V2) => builder.build_v2_data(),
-                (true, FormatVersion::V2) => builder.build_v2_deletes(),
-                // A carried v3 entry keeps its own `first_row_id`: the manifest
-                // reader materialized the inherited value on load, and the
-                // writer serializes it, so the fresh `first_row_id` this
-                // rebuilt manifest is about to be assigned renumbers nothing.
-                (false, FormatVersion::V3) => builder.build_v3_data(),
-                (true, FormatVersion::V3) => builder.build_v3_deletes(),
-                (true, FormatVersion::V1) => {
-                    return Err(Error::metadata(
-                        self.table.identifier().to_string(),
-                        "format v1 table carries delete files",
-                    ));
-                }
-            };
-
-            for entry in survivors {
-                // Invariant 2. `add_existing_file` preserves the entry's own
-                // sequence number and snapshot id; `add_file` would stamp this
-                // snapshot's, making an untouched file look newer than the
-                // deletes that apply to it.
-                writer
-                    .add_existing_file(
+            // Invariant 3: under the spec it was written under, not the table's
+            // current one.
+            let mut writer =
+                self.manifest_writer(loaded.file.partition_spec_id, loaded.file.content)?;
+            for entry in &loaded.entries {
+                if is_removed(entry) {
+                    // Invariant 6.
+                    writer.add_delete_file(
                         entry.data_file().clone(),
-                        entry.snapshot_id().unwrap_or(self.snapshot_id),
                         entry.sequence_number().unwrap_or(0),
                         entry.file_sequence_number,
                     )
-                    .map_err(|e| Error::Storage(Box::new(e)))?;
+                } else {
+                    self.carry(&mut writer, entry)
+                }
+                .map_err(|e| Error::Storage(Box::new(e)))?;
             }
-
-            manifests.push(
-                writer
-                    .write_manifest_file()
-                    .await
-                    .map_err(|e| Error::Storage(Box::new(e)))?,
-            );
+            manifests.push(finish(writer).await?);
         }
 
         if !added.is_empty() {
             // Added files are written under the table's *current* spec, which
             // is the spec they were partitioned by — the rewrite refuses any
             // group that was not (see `crate::ops::compact`).
-            let spec = metadata.default_partition_spec().as_ref().clone();
-            let output = self.new_manifest_output("data")?;
-            let builder = ManifestWriterBuilder::new(output, Some(self.snapshot_id), schema, spec);
-            let mut writer = match format_version {
-                FormatVersion::V1 => builder.build_v1(),
-                FormatVersion::V2 => builder.build_v2_data(),
-                // An added v3 file's entry leaves `first_row_id` null. Its rows
-                // carry their ids physically (see `check_lineage`), and the
-                // inherited range only ever applies to rows whose id is null.
-                FormatVersion::V3 => builder.build_v3_data(),
-            };
-
+            //
+            // An added v3 file's entry leaves `first_row_id` null. Its rows
+            // carry their ids physically (see `check_lineage`), and the
+            // inherited range only ever applies to rows whose id is null.
+            let mut writer = self.manifest_writer(
+                metadata.default_partition_spec_id(),
+                ManifestContentType::Data,
+            )?;
             for file in added {
                 // Invariant 2, the other half. A newly written file genuinely
                 // belongs to this snapshot, so it takes the new sequence
@@ -731,16 +622,156 @@ impl<'a> SnapshotProducer<'a> {
                     .add_file(file.clone(), metadata.next_sequence_number())
                     .map_err(|e| Error::Storage(Box::new(e)))?;
             }
-
-            manifests.push(
-                writer
-                    .write_manifest_file()
-                    .await
-                    .map_err(|e| Error::Storage(Box::new(e)))?,
-            );
+            manifests.push(finish(writer).await?);
         }
 
         Ok(manifests)
+    }
+
+    /// Write `entries`, live ones that share a spec and a content type, into one
+    /// manifest.
+    pub(crate) async fn write_carried(
+        &self,
+        entries: &[ManifestEntryRef],
+        spec_id: i32,
+        content: ManifestContentType,
+    ) -> Result<ManifestFile> {
+        let mut writer = self.manifest_writer(spec_id, content)?;
+        for entry in entries {
+            self.carry(&mut writer, entry)
+                .map_err(|e| Error::Storage(Box::new(e)))?;
+        }
+        finish(writer).await
+    }
+
+    /// How many bytes these entries take in a manifest this crate writes.
+    ///
+    /// Measured by writing some of them to memory. The manifests they come from
+    /// do not say: Java compresses the ones it writes and `iceberg` 0.11.0 does
+    /// not, and what an entry weighs depends on how many columns have bounds.
+    pub(crate) async fn measure(
+        &self,
+        entries: &[ManifestEntryRef],
+        spec_id: i32,
+        content: ManifestContentType,
+    ) -> Result<u64> {
+        const SAMPLE: usize = 64;
+
+        let stride = entries.len().div_ceil(SAMPLE).max(1);
+        let sample: Vec<_> = entries.iter().step_by(stride).cloned().collect();
+        let size_of = async |entries: &[ManifestEntryRef]| {
+            let output = FileIO::new_with_memory()
+                .new_output("memory://sample.avro")
+                .map_err(|e| Error::Storage(Box::new(e)))?;
+            let mut writer = self.manifest_writer_to(output, spec_id, content)?;
+            for entry in entries {
+                self.carry(&mut writer, entry)
+                    .map_err(|e| Error::Storage(Box::new(e)))?;
+            }
+            let length = finish(writer).await?.manifest_length;
+            Ok::<u64, Error>(length.max(0) as u64)
+        };
+        let header = size_of(&[]).await?;
+        let written = size_of(&sample).await?.saturating_sub(header);
+        Ok(header + written * entries.len() as u64 / sample.len().max(1) as u64)
+    }
+
+    /// Invariant 2. `add_existing_file` preserves the entry's own sequence
+    /// number and snapshot id; `add_file` would stamp this snapshot's, making an
+    /// untouched file look newer than the deletes that apply to it.
+    ///
+    /// A v3 entry keeps its own `first_row_id`, which the manifest reader
+    /// materialized on load, so the fresh range this manifest is about to be
+    /// assigned renumbers nothing.
+    fn carry(&self, writer: &mut ManifestWriter, entry: &ManifestEntry) -> iceberg::Result<()> {
+        writer.add_existing_file(
+            entry.data_file().clone(),
+            entry.snapshot_id().unwrap_or(self.snapshot_id),
+            entry.sequence_number().unwrap_or(0),
+            entry.file_sequence_number,
+        )
+    }
+
+    fn manifest_writer(
+        &self,
+        spec_id: i32,
+        content: ManifestContentType,
+    ) -> Result<ManifestWriter> {
+        let location = format!(
+            "{}/{}-m-{}-{}.avro",
+            super::metadata_dir(self.table.metadata()),
+            self.snapshot_id,
+            match content {
+                ManifestContentType::Data => "data",
+                ManifestContentType::Deletes => "delete",
+            },
+            Uuid::new_v4()
+        );
+        let output = self
+            .table
+            .file_io()
+            .new_output(&location)
+            .map_err(|e| Error::Storage(Box::new(e)))?;
+        self.manifest_writer_to(output, spec_id, content)
+    }
+
+    fn manifest_writer_to(
+        &self,
+        output: OutputFile,
+        spec_id: i32,
+        content: ManifestContentType,
+    ) -> Result<ManifestWriter> {
+        let metadata = self.table.metadata();
+        let spec = self.spec_for(spec_id)?;
+        let builder = ManifestWriterBuilder::new(
+            output,
+            Some(self.snapshot_id),
+            self.schema_for(&spec)?,
+            spec,
+        );
+        Ok(match (content, metadata.format_version()) {
+            (ManifestContentType::Data, FormatVersion::V1) => builder.build_v1(),
+            (ManifestContentType::Data, FormatVersion::V2) => builder.build_v2_data(),
+            (ManifestContentType::Data, FormatVersion::V3) => builder.build_v3_data(),
+            (ManifestContentType::Deletes, FormatVersion::V2) => builder.build_v2_deletes(),
+            (ManifestContentType::Deletes, FormatVersion::V3) => builder.build_v3_deletes(),
+            // An error rather than a panic because this is somebody else's
+            // metadata.
+            (ManifestContentType::Deletes, FormatVersion::V1) => {
+                return Err(Error::metadata(
+                    self.table.identifier().to_string(),
+                    "format v1 table carries delete files",
+                ));
+            }
+        })
+    }
+
+    /// The schema to write a manifest of this spec under.
+    ///
+    /// The current one, unless the spec partitions by a column that has been
+    /// dropped since: a partition value has no type without its source column.
+    /// Then it is the newest schema that still has the column.
+    fn schema_for(&self, spec: &PartitionSpec) -> Result<iceberg::spec::SchemaRef> {
+        let metadata = self.table.metadata();
+        let current = metadata.current_schema();
+        if spec.partition_type(current).is_ok() {
+            return Ok(current.clone());
+        }
+        metadata
+            .schemas_iter()
+            .filter(|schema| spec.partition_type(schema).is_ok())
+            .max_by_key(|schema| schema.schema_id())
+            .cloned()
+            .ok_or_else(|| {
+                Error::metadata(
+                    self.table.identifier().to_string(),
+                    format!(
+                        "no schema in the table metadata has the columns partition spec {} is \
+                         built on",
+                        spec.spec_id()
+                    ),
+                )
+            })
     }
 
     /// The partition spec a manifest was written under.
@@ -822,20 +853,6 @@ impl<'a> SnapshotProducer<'a> {
         Ok((location, row_range))
     }
 
-    pub(crate) fn new_manifest_output(&self, kind: &str) -> Result<iceberg::io::OutputFile> {
-        let location = format!(
-            "{}/{}-m-{}-{}.avro",
-            super::metadata_dir(self.table.metadata()),
-            self.snapshot_id,
-            kind,
-            Uuid::new_v4()
-        );
-        self.table
-            .file_io()
-            .new_output(&location)
-            .map_err(|e| Error::Storage(Box::new(e)))
-    }
-
     /// The snapshot summary.
     ///
     /// Engines read these to explain a table's history, so the counts are the
@@ -856,61 +873,32 @@ impl<'a> SnapshotProducer<'a> {
         // a retired delete file in with `deleted-data-files` reports a rewrite
         // as having dropped more data than it did.
         set("added-data-files", rewrite.added.len().to_string());
-        set("deleted-data-files", counts.removed_data.to_string());
+        set("deleted-data-files", counts.removed.data.to_string());
         set("added-files-size", added_bytes.to_string());
-        set("removed-files-size", counts.removed_bytes.to_string());
+        set("removed-files-size", counts.removed.bytes.to_string());
         set("added-records", added_records.to_string());
-        set("deleted-records", counts.removed_records.to_string());
-        if counts.removed_position_deletes > 0 {
-            set(
+        set("deleted-records", counts.removed.records.to_string());
+        let removed = &counts.removed;
+        for (key, count) in [
+            ("removed-delete-files", removed.delete_files() as u64),
+            (
                 "removed-position-delete-files",
-                counts.removed_position_deletes.to_string(),
-            );
-        }
-        if counts.removed_equality_deletes > 0 {
-            set(
+                removed.position_deletes as u64,
+            ),
+            ("removed-dvs", removed.deletion_vectors as u64),
+            (
                 "removed-equality-delete-files",
-                counts.removed_equality_deletes.to_string(),
-            );
+                removed.equality_deletes as u64,
+            ),
+            ("removed-position-deletes", removed.position_delete_records),
+            ("removed-equality-deletes", removed.equality_delete_records),
+        ] {
+            if count > 0 {
+                set(key, count.to_string());
+            }
         }
-        if counts.removed_delete_files() > 0 {
-            set(
-                "removed-delete-files",
-                counts.removed_delete_files().to_string(),
-            );
-        }
 
-        // Totals, as they stand after this snapshot.
-        set(
-            "total-data-files",
-            (counts.surviving_data + rewrite.added.len()).to_string(),
-        );
-        set(
-            "total-delete-files",
-            counts.surviving_delete_files().to_string(),
-        );
-        set(
-            "total-position-deletes",
-            counts.surviving_position_delete_records.to_string(),
-        );
-        set(
-            "total-equality-deletes",
-            counts.surviving_equality_delete_records.to_string(),
-        );
-        set(
-            "total-records",
-            (counts.surviving_records + added_records).to_string(),
-        );
-        set(
-            "total-files-size",
-            (counts.surviving_bytes + added_bytes).to_string(),
-        );
-
-        // So an operator reading table history in Spark or Trino can see which
-        // tool produced a snapshot, and why.
-        set("engine-name", "bergman".to_string());
-        set("engine-version", env!("CARGO_PKG_VERSION").to_string());
-
+        p.extend(counts.totals(rewrite.added.len(), added_bytes, added_records));
         Summary {
             // `replace`, not `overwrite`: the rows are unchanged and only their
             // physical layout differs. Engines use this to skip a rewrite
@@ -1016,70 +1004,112 @@ fn is_dead_by_sequence(
     }
 }
 
-/// What a rewrite removes and what survives it, counted once.
+/// Files of a snapshot, by kind.
 #[derive(Debug, Default)]
-struct Counts {
-    removed_data: usize,
-    removed_position_deletes: usize,
-    removed_equality_deletes: usize,
-    removed_bytes: u64,
-    removed_records: u64,
-    surviving_data: usize,
-    surviving_position_deletes: usize,
-    surviving_equality_deletes: usize,
-    surviving_position_delete_records: u64,
-    surviving_equality_delete_records: u64,
-    surviving_bytes: u64,
-    surviving_records: u64,
+struct Tally {
+    data: usize,
+    position_deletes: usize,
+    deletion_vectors: usize,
+    equality_deletes: usize,
+    records: u64,
+    position_delete_records: u64,
+    equality_delete_records: u64,
+    bytes: u64,
+}
+
+impl Tally {
+    fn add(&mut self, file: &DataFile) {
+        let vector = file.file_format() == DataFileFormat::Puffin;
+        // A vector weighs what it takes inside its container, whose size its
+        // entry gives as the file's.
+        self.bytes += file
+            .content_size_in_bytes()
+            .filter(|_| vector)
+            .map_or(file.file_size_in_bytes(), |size| size.max(0) as u64);
+        match file.content_type() {
+            DataContentType::Data => {
+                self.data += 1;
+                self.records += file.record_count();
+            }
+            DataContentType::PositionDeletes => {
+                if vector {
+                    self.deletion_vectors += 1;
+                } else {
+                    self.position_deletes += 1;
+                }
+                self.position_delete_records += file.record_count();
+            }
+            DataContentType::EqualityDeletes => {
+                self.equality_deletes += 1;
+                self.equality_delete_records += file.record_count();
+            }
+        }
+    }
+
+    fn delete_files(&self) -> usize {
+        self.position_deletes + self.deletion_vectors + self.equality_deletes
+    }
+}
+
+/// What a commit removes and what survives it, counted once.
+#[derive(Debug, Default)]
+pub(crate) struct Counts {
+    removed: Tally,
+    surviving: Tally,
 }
 
 impl Counts {
-    fn of(existing: &[LoadedManifest], removed: &HashSet<FileRef>, _added: &[DataFile]) -> Self {
+    pub(crate) fn of(existing: &[LoadedManifest], removed: &HashSet<FileRef>) -> Self {
         let mut counts = Self::default();
-        for entry in existing.iter().flat_map(|m| m.entries.iter()) {
-            let file = entry.data_file();
-            let gone = removed.contains(&FileRef::of_entry(entry));
-            match (gone, file.content_type()) {
-                (true, DataContentType::Data) => {
-                    counts.removed_data += 1;
-                    counts.removed_bytes += file.file_size_in_bytes();
-                    counts.removed_records += file.record_count();
-                }
-                (true, DataContentType::PositionDeletes) => {
-                    counts.removed_position_deletes += 1;
-                    counts.removed_bytes += file.file_size_in_bytes();
-                }
-                (true, DataContentType::EqualityDeletes) => {
-                    counts.removed_equality_deletes += 1;
-                    counts.removed_bytes += file.file_size_in_bytes();
-                }
-                (false, DataContentType::Data) => {
-                    counts.surviving_data += 1;
-                    counts.surviving_bytes += file.file_size_in_bytes();
-                    counts.surviving_records += file.record_count();
-                }
-                (false, DataContentType::PositionDeletes) => {
-                    counts.surviving_position_deletes += 1;
-                    counts.surviving_position_delete_records += file.record_count();
-                    counts.surviving_bytes += file.file_size_in_bytes();
-                }
-                (false, DataContentType::EqualityDeletes) => {
-                    counts.surviving_equality_deletes += 1;
-                    counts.surviving_equality_delete_records += file.record_count();
-                    counts.surviving_bytes += file.file_size_in_bytes();
-                }
+        for entry in existing.iter().flat_map(|m| &m.entries) {
+            if removed.contains(&FileRef::of_entry(entry)) {
+                &mut counts.removed
+            } else {
+                &mut counts.surviving
             }
+            .add(entry.data_file());
         }
         counts
     }
 
-    fn removed_delete_files(&self) -> usize {
-        self.removed_position_deletes + self.removed_equality_deletes
+    /// The summary's totals as they stand after the snapshot, which each writer
+    /// computes from the snapshot before: one that leaves them out ends the
+    /// count for everybody after it. Beside them, which tool wrote it.
+    pub(crate) fn totals(
+        &self,
+        added_files: usize,
+        added_bytes: u64,
+        added_records: u64,
+    ) -> HashMap<String, String> {
+        let after = &self.surviving;
+        HashMap::from(
+            [
+                ("total-data-files", (after.data + added_files) as u64),
+                ("total-delete-files", after.delete_files() as u64),
+                ("total-position-deletes", after.position_delete_records),
+                ("total-equality-deletes", after.equality_delete_records),
+                ("total-records", after.records + added_records),
+                ("total-files-size", after.bytes + added_bytes),
+            ]
+            .map(|(key, count)| (key.to_string(), count.to_string())),
+        )
+        .into_iter()
+        .chain([
+            ("engine-name".to_string(), "bergman".to_string()),
+            (
+                "engine-version".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+        ])
+        .collect()
     }
+}
 
-    fn surviving_delete_files(&self) -> usize {
-        self.surviving_position_deletes + self.surviving_equality_deletes
-    }
+async fn finish(writer: ManifestWriter) -> Result<ManifestFile> {
+    writer
+        .write_manifest_file()
+        .await
+        .map_err(|e| Error::Storage(Box::new(e)))
 }
 
 /// A random, non-zero snapshot id.
@@ -1096,6 +1126,8 @@ fn rand_snapshot_id() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use iceberg::spec::ManifestStatus;
+
     use super::*;
 
     #[test]
@@ -1278,90 +1310,6 @@ mod tests {
         // `overwrite` would tell every downstream consumer the rows changed.
         // They did not — only their layout did.
         assert_eq!(Operation::Replace.as_str(), "replace");
-    }
-
-    #[test]
-    fn a_table_with_no_configured_retention_gets_an_empty_branch_reference() {
-        // The default has to be "nothing configured" rather than anything
-        // invented: a retention Bergman made up would start expiring snapshots
-        // on a schedule the table's owner never asked for.
-        let retention = BranchRetention::default().main_or_default();
-        assert!(matches!(
-            retention,
-            SnapshotRetention::Branch {
-                min_snapshots_to_keep: None,
-                max_snapshot_age_ms: None,
-                max_ref_age_ms: None,
-            }
-        ));
-    }
-
-    #[test]
-    fn a_configured_retention_survives_the_commit_that_moves_the_branch() {
-        // `set-snapshot-ref` replaces the whole reference, so a commit that
-        // named no retention would silently erase what
-        // `ALTER TABLE … CREATE BRANCH main RETAIN …` configured — visible only
-        // the next time expiration ran.
-        let retention = BranchRetention {
-            main: Some(SnapshotRetention::Branch {
-                min_snapshots_to_keep: Some(42),
-                max_snapshot_age_ms: Some(86_400_000),
-                max_ref_age_ms: None,
-            }),
-        };
-
-        assert!(matches!(
-            retention.main_or_default(),
-            SnapshotRetention::Branch {
-                min_snapshots_to_keep: Some(42),
-                max_snapshot_age_ms: Some(86_400_000),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn refs_are_read_out_of_the_metadata_document() {
-        // Upstream keeps `TableMetadata::refs` crate-private and derives no
-        // `Serialize`, so this parse is the only way to see the field. It reads
-        // the specified JSON shape, which is stable.
-        #[derive(serde::Deserialize)]
-        struct Refs {
-            #[serde(default)]
-            refs: HashMap<String, iceberg::spec::SnapshotReference>,
-        }
-
-        let document = serde_json::json!({
-            "refs": {
-                "main": {
-                    "snapshot-id": 7,
-                    "type": "branch",
-                    "min-snapshots-to-keep": 5,
-                    "max-snapshot-age-ms": 3600000
-                }
-            }
-        });
-
-        let parsed: Refs = serde_json::from_value(document).unwrap();
-        assert!(matches!(
-            parsed.refs["main"].retention,
-            SnapshotRetention::Branch {
-                min_snapshots_to_keep: Some(5),
-                max_snapshot_age_ms: Some(3_600_000),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn a_metadata_document_without_refs_yields_no_retention() {
-        #[derive(serde::Deserialize)]
-        struct Refs {
-            #[serde(default)]
-            refs: HashMap<String, iceberg::spec::SnapshotReference>,
-        }
-        let parsed: Refs = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(parsed.refs.is_empty());
     }
 
     /// The v3 hazard this type exists for.

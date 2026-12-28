@@ -151,6 +151,15 @@ impl Credential {
         })
     }
 
+    /// Whether the token exchange goes to another origin than the catalog's.
+    pub fn leaves(&self, uri: &str) -> bool {
+        let origin = |url: &str| reqwest::Url::parse(url).ok().map(|u| u.origin());
+        match self {
+            Self::ClientCredentials { token_endpoint, .. } => origin(token_endpoint) != origin(uri),
+            _ => false,
+        }
+    }
+
     /// Whether this credential needs renewing over time.
     pub fn is_refreshable(&self) -> bool {
         matches!(self, Self::ClientCredentials { .. })
@@ -315,6 +324,21 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn an_identity_provider_elsewhere_is_told_apart_from_the_catalog() {
+        // `header.*` may carry a secret meant for the catalog alone.
+        let leaves = |server: Option<&str>| {
+            let mut given = HashMap::from([("credential".to_string(), "id:secret".to_string())]);
+            given.extend(server.map(|s| ("oauth2-server-uri".to_string(), s.to_string())));
+            Credential::from_properties(&given, None, "https://catalog.example/api")
+                .unwrap()
+                .leaves("https://catalog.example/api")
+        };
+        assert!(!leaves(None));
+        assert!(!leaves(Some("https://catalog.example/oauth")));
+        assert!(leaves(Some("https://login.example/token")));
     }
 
     #[test]

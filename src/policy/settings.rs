@@ -101,9 +101,9 @@ pub struct CompactionSettings {
     /// How much memory one file group's rewrite may use.
     ///
     /// A real budget rather than an estimate: it becomes the executor's memory
-    /// pool, and the two operators that can want more than a batch at a time —
-    /// the sort, and the anti-join that applies equality deletes — **spill to
-    /// disk** when they reach it rather than failing.
+    /// pool. The sort **spills to disk** when it reaches it. The keys of the
+    /// equality deletes that apply to the group are held in memory, one row per
+    /// distinct key, and a group whose keys do not fit fails and says so.
     #[serde(default)]
     pub max_sort_memory: Option<u64>,
 
@@ -140,7 +140,7 @@ impl CompactionSettings {
                 )));
             }
         }
-        if let Some(1) = self.max_input_files {
+        if self.max_input_files.is_some_and(|n| n < 2) {
             return Err(Error::policy(format!(
                 "{where_}: compaction.max_input_files must be at least 2; \
                  a group of one file would be read and written back unchanged"
@@ -148,7 +148,8 @@ impl CompactionSettings {
         }
         if self.sort.as_ref().is_some_and(|s| s.is_empty()) {
             return Err(Error::policy(format!(
-                "{where_}: compaction.sort is an empty list; omit it to leave output unsorted"
+                "{where_}: compaction.sort is an empty list; omit it to follow the table's own \
+                 sort order"
             )));
         }
         if let Some(trigger) = &self.trigger {

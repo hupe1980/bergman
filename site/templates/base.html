@@ -32,8 +32,10 @@
 
 <title>{% if is_doc %}{{ seo_title }} · {{ config.title }}{% else %}{{ config.title }} — {{ seo_title }}{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
+{% block robots -%}
 <link rel="canonical" href="{{ page_url }}">
-{% block robots %}{% endblock robots %}
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+{%- endblock robots %}
 
 <meta property="og:type" content="{% if is_doc %}article{% else %}website{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
@@ -50,7 +52,6 @@
 <meta name="twitter:image" content="{{ og_image }}">
 
 <link rel="icon" href="{{ get_url(path='favicon.svg', trailing_slash=false) }}" type="image/svg+xml">
-<link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml', trailing_slash=false) }}">
 
 {# One stylesheet. The syntax themes are compiled into it rather than linked
    separately — see sass/_syntax.scss for why they cannot be two <link>s. #}

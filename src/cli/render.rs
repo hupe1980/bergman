@@ -2,12 +2,12 @@
 
 use comfy_table::{Cell, Table, presets};
 
-use crate::cli::{Format, plural};
+use crate::cli::Format;
 use crate::engine::PolicyExplanation;
 use crate::error::Result;
 use crate::plan::{Inspection, MaintenancePlan, OperationResult, RunReport, TableWhy, Unexamined};
 use crate::policy::{Decision, TableRef};
-use crate::util::{human_bytes, human_duration};
+use crate::util::{human_bytes, human_duration, human_ratio, plural};
 
 fn table() -> Table {
     let mut t = Table::new();
@@ -20,7 +20,7 @@ fn table() -> Table {
 /// Render `bergman inspect`.
 pub fn inspect(inspection: &Inspection, format: Format) -> Result<()> {
     if format == Format::Json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(inspection).unwrap_or_default()
         );
@@ -29,8 +29,8 @@ pub fn inspect(inspection: &Inspection, format: Format) -> Result<()> {
 
     let health = &inspection.tables;
     if health.is_empty() {
-        println!("No tables matched.");
-        print!("{}", unexamined_text(&inspection.unexamined));
+        outln!("No tables matched.");
+        out!("{}", unexamined_text(&inspection.unexamined));
         return Ok(());
     }
 
@@ -81,7 +81,7 @@ pub fn inspect(inspection: &Inspection, format: Format) -> Result<()> {
             Cell::new(if deletes == 0 {
                 "—".to_string()
             } else {
-                format!("{deletes} ({:.0}%)", h.files.delete_ratio() * 100.0)
+                format!("{deletes} ({})", human_ratio(h.files.delete_ratio()))
             }),
             Cell::new(format!(
                 "{}{}",
@@ -102,8 +102,8 @@ pub fn inspect(inspection: &Inspection, format: Format) -> Result<()> {
         ]);
     }
 
-    println!("{t}");
-    print!("{}", unexamined_text(&inspection.unexamined));
+    outln!("{t}");
+    out!("{}", unexamined_text(&inspection.unexamined));
     Ok(())
 }
 
@@ -118,7 +118,7 @@ fn unexamined_text(unexamined: &[Unexamined]) -> String {
 /// Render `bergman plan`.
 pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
     if format == Format::Json {
-        println!("{}", serde_json::to_string_pretty(plan).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(plan).unwrap_or_default());
         return Ok(());
     }
 
@@ -127,46 +127,42 @@ pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
     // and printing "nothing to do" over them is exactly the silence the whole
     // notes mechanism exists to prevent.
     if plan.is_empty() && plan.notes().next().is_none() {
-        println!(
+        outln!(
             "Nothing to do. {} examined.",
             plural(plan.uneventful.len(), "table")
         );
-        print!("{}", uneventful_text(plan));
-        print!("{}", unexamined_text(&plan.unexamined));
+        out!("{}", uneventful_text(plan));
+        out!("{}", unexamined_text(&plan.unexamined));
         return Ok(());
     }
 
     for table_plan in &plan.tables {
-        println!("\n{}", table_plan.table);
-        println!("  rule: {}", table_plan.policy.matched_rule);
-
-        for warning in &table_plan.policy.warnings {
-            println!("  warning: {warning}");
-        }
+        outln!("\n{}", table_plan.table);
+        outln!("  rule: {}", table_plan.policy.matched_rule);
 
         // Work the policy asked for that this table cannot receive. Printed
         // whether or not anything else is planned, because a table that appears
         // with no operations and no explanation reads as a healthy one.
         for note in &table_plan.notes {
-            println!("  note: {note}");
+            outln!("  note: {note}");
         }
 
         for op in &table_plan.operations {
-            println!("  -> {}", op.kind);
-            println!("     why: {}", op.reason);
+            outln!("  -> {}", op.kind);
+            outln!("     why: {}", op.reason);
 
             if op.estimate.input_files > 0 {
-                println!(
-                    "     reads {} files ({}), writes ~{} files",
-                    op.estimate.input_files,
+                outln!(
+                    "     reads {} ({}), writes ~{}",
+                    plural(op.estimate.input_files, "file"),
                     human_bytes(op.estimate.input_bytes),
-                    op.estimate.output_files
+                    plural(op.estimate.output_files, "file")
                 );
             }
             if op.estimate.snapshots_removed > 0 {
-                println!(
-                    "     removes up to {} snapshots",
-                    op.estimate.snapshots_removed
+                outln!(
+                    "     removes up to {}",
+                    plural(op.estimate.snapshots_removed, "snapshot")
                 );
             }
         }
@@ -175,14 +171,14 @@ pub fn plan(plan: &MaintenancePlan, format: Format) -> Result<()> {
     // Tables with work, not entries in the list: a table that appears only to
     // explain why its policy cannot apply is not a table being maintained, and
     // counting it as one would overstate what the cycle will do.
-    println!(
-        "\n{} tables, {} operations, {} to read",
-        plan.tables.iter().filter(|t| t.has_work()).count(),
-        plan.operation_count(),
+    outln!(
+        "\n{}, {}, {} to read",
+        plural(plan.tables.iter().filter(|t| t.has_work()).count(), "table"),
+        plural(plan.operation_count(), "operation"),
         human_bytes(plan.total_input_bytes()),
     );
-    print!("{}", uneventful_text(plan));
-    print!("{}", unexamined_text(&plan.unexamined));
+    out!("{}", uneventful_text(plan));
+    out!("{}", unexamined_text(&plan.unexamined));
     Ok(())
 }
 
@@ -209,10 +205,10 @@ fn uneventful_text(plan: &MaintenancePlan) -> String {
 /// Render `bergman why`.
 pub fn why(why: &TableWhy, format: Format) -> Result<()> {
     if format == Format::Json {
-        println!("{}", serde_json::to_string_pretty(why).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(why).unwrap_or_default());
         return Ok(());
     }
-    print!("{}", why_text(why));
+    out!("{}", why_text(why));
     Ok(())
 }
 
@@ -275,7 +271,7 @@ fn why_text(why: &TableWhy) -> String {
 /// Render `bergman run`.
 pub fn report(report: &RunReport, format: Format) -> Result<()> {
     if format == Format::Json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(report).unwrap_or_default()
         );
@@ -283,9 +279,9 @@ pub fn report(report: &RunReport, format: Format) -> Result<()> {
     }
 
     for table_outcome in &report.tables {
-        println!("\n{}", table_outcome.table);
+        outln!("\n{}", table_outcome.table);
         for note in &table_outcome.notes {
-            println!("  note: {note}");
+            outln!("  note: {note}");
         }
         for op in &table_outcome.operations {
             let (marker, detail) = match &op.result {
@@ -295,22 +291,33 @@ pub fn report(report: &RunReport, format: Format) -> Result<()> {
                 OperationResult::Conflicted { detail } => ("<>", detail.clone()),
                 OperationResult::Failed { error } => ("XX", error.clone()),
             };
-            println!("  [{marker}] {}: {detail}", op.kind);
+            outln!("  [{marker}] {}: {detail}", op.kind);
         }
     }
 
     if !report.unexamined.is_empty() {
-        print!("\n{}", unexamined_text(&report.unexamined));
+        out!("\n{}", unexamined_text(&report.unexamined));
     }
 
-    println!("\n{report}");
+    outln!("\n{report}");
     Ok(())
+}
+
+/// Render one of a daemon's cycles: as `run` does, except that JSON is one line
+/// per cycle, which is what a log pipeline splits on.
+pub fn cycle(report: &RunReport, format: Format) {
+    match format {
+        Format::Json => outln!("{}", serde_json::to_string(report).unwrap_or_default()),
+        Format::Text => {
+            let _ = self::report(report, format);
+        }
+    }
 }
 
 /// Render `bergman policy explain`.
 pub fn explain(explanation: &PolicyExplanation, format: Format) -> Result<()> {
     if format == Format::Json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(explanation).unwrap_or_default()
         );
@@ -319,7 +326,7 @@ pub fn explain(explanation: &PolicyExplanation, format: Format) -> Result<()> {
 
     let table = &explanation.table;
     if let Some(error) = &explanation.unread {
-        println!(
+        outln!(
             "note: {table} could not be read, so its own properties and any catalog policy \
              are missing from this answer: {error}\n"
         );
@@ -327,14 +334,14 @@ pub fn explain(explanation: &PolicyExplanation, format: Format) -> Result<()> {
 
     match &explanation.decision {
         Decision::Unmatched => {
-            println!("{table}: no rule matches. Not maintained.");
+            outln!("{table}: no rule matches. Not maintained.");
         }
         Decision::Skip { pattern } => {
-            println!("{table}: excluded by rule \"{pattern}\".");
+            outln!("{table}: excluded by rule \"{pattern}\".");
         }
         Decision::Maintain(policy) => {
-            println!("{table}");
-            println!("  matched rule: {}\n", policy.matched_rule);
+            outln!("{table}");
+            outln!("  matched rule: {}\n", policy.matched_rule);
 
             // Every resolved setting, not a selection. The command exists to
             // answer "why is it *that*", and a knob missing from the table is a
@@ -508,10 +515,10 @@ pub fn explain(explanation: &PolicyExplanation, format: Format) -> Result<()> {
                 );
             }
 
-            println!("{t}");
+            outln!("{t}");
 
             for warning in &policy.warnings {
-                println!("\nwarning: {warning}");
+                outln!("\nwarning: {warning}");
             }
         }
     }
@@ -525,7 +532,7 @@ pub fn matches(matches: &[(TableRef, Decision)], format: Format) -> Result<()> {
             .iter()
             .map(|(t, d)| serde_json::json!({ "table": t.to_string(), "decision": d }))
             .collect();
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&json).unwrap_or_default()
         );
@@ -546,7 +553,7 @@ pub fn matches(matches: &[(TableRef, Decision)], format: Format) -> Result<()> {
             Cell::new(rule),
         ]);
     }
-    println!("{t}");
+    outln!("{t}");
     Ok(())
 }
 
@@ -564,13 +571,13 @@ fn add(t: &mut Table, setting: &str, value: &str, from: &str) {
 #[cfg(feature = "metrics")]
 pub fn status(status: &crate::sched::DaemonStatus, format: Format) -> Result<()> {
     if format == Format::Json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(status).unwrap_or_default()
         );
         return Ok(());
     }
-    print!("{}", status_text(status, chrono::Utc::now()));
+    out!("{}", status_text(status, chrono::Utc::now()));
     Ok(())
 }
 
@@ -613,21 +620,21 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
     out.push('\n');
 
     if let Some(c) = &s.last_cycle {
-        let what = match (&c.error, &c.summary) {
-            (Some(e), _) => format!("FAILED: {e}"),
-            (None, Some(summary)) => summary.clone(),
-            (None, None) => String::new(),
-        };
         let _ = writeln!(
             out,
-            "last cycle {} ({}) at {}: {what}",
+            "last cycle {} ({}) at {}: {}",
             c.number,
             c.trigger,
-            clock(c.finished_at)
+            clock(c.finished_at),
+            c.summary
         );
         if !c.deferred.is_empty() {
             let names: Vec<String> = c.deferred.iter().map(ToString::to_string).collect();
-            let _ = writeln!(out, "deferred by the byte budget: {}", names.join(", "));
+            let why = match &c.outside_window {
+                Some(window) => format!("outside the maintenance window {window}"),
+                None => "by the byte budget".into(),
+            };
+            let _ = writeln!(out, "deferred {why}: {}", names.join(", "));
         }
     }
 
@@ -688,12 +695,22 @@ fn status_text(s: &crate::sched::DaemonStatus, now: chrono::DateTime<chrono::Utc
             "Nothing needs attention.\n"
         });
     } else {
-        let _ = writeln!(
-            out,
-            "{} need{} attention.",
-            plural(attention.len(), "table"),
-            if attention.len() == 1 { "s" } else { "" }
-        );
+        let mut parts = Vec::new();
+        if !attention.is_empty() {
+            let verb = if attention.len() == 1 {
+                "needs"
+            } else {
+                "need"
+            };
+            parts.push(format!(
+                "{} {verb} attention",
+                plural(attention.len(), "table")
+            ));
+        }
+        if !s.unexamined.is_empty() {
+            parts.push(format!("{} could not be examined", s.unexamined.len()));
+        }
+        let _ = writeln!(out, "{}.", parts.join(", "));
     }
     out
 }
@@ -740,8 +757,8 @@ mod tests {
                 number: 3,
                 trigger: "interval".into(),
                 finished_at: at(9, 0),
-                summary: Some("2 tables, 1 operations succeeded in 4s".into()),
-                error: None,
+                summary: "2 tables, 1 operation succeeded in 4s".into(),
+                outside_window: None,
                 deferred: vec![],
             }),
             unexamined: vec![],
@@ -773,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_cycle_is_reported_even_with_no_table_in_trouble() {
+    fn a_catalog_nobody_can_read_is_reported_even_with_no_table_in_trouble() {
         let status = DaemonStatus {
             started_at: at(8, 0),
             cycles: 1,
@@ -783,16 +800,21 @@ mod tests {
                 number: 1,
                 trigger: "interval".into(),
                 finished_at: at(8, 1),
-                summary: None,
-                error: Some("catalog unreachable".into()),
+                summary: "0 tables, 0 operations succeeded in 0s".into(),
                 deferred: vec![],
+                outside_window: None,
             }),
-            unexamined: vec![],
+            unexamined: vec![Unexamined {
+                catalog: "prod".into(),
+                namespace: vec![],
+                table: None,
+                error: "connection refused".into(),
+            }],
             tables: vec![],
         };
         let text = status_text(&status, at(8, 2));
-        assert!(text.contains("FAILED: catalog unreachable"), "{text}");
-        assert!(!text.contains("Nothing needs attention"), "{text}");
+        assert!(text.contains("connection refused"), "{text}");
+        assert!(text.ends_with("\n1 could not be examined.\n"), "{text}");
         assert!(status.needs_attention());
     }
 

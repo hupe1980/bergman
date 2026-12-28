@@ -102,6 +102,13 @@ forever and looks fine.
   `set-snapshot-ref` replaces the whole reference, so a commit naming no
   retention erases what the table's owner configured — visible only the next time
   expiration runs.
+- **A removed file leaves a `DELETED` entry in the snapshot that removed it.**
+  Java's writers find a concurrently removed file only through such an entry. Left
+  out, a `DELETE` that raced the rewrite commits against a file nobody reads and its
+  rows come back.
+- **Each operation of a run works on the table as the one before left it.** The
+  engine loads the table again per operation; one loaded for the first is stale for
+  the second, and expiring or deleting from a stale table is how live files go.
 - **A rewrite never drops a delete file another file still needs.** A delete file
   is retired only when *every* data file it applies to is inside the group being
   rewritten, which is why the whole table is planned before anything is written.
@@ -136,6 +143,8 @@ forever and looks fine.
 - **Nothing deletes a file because a delete it contains became dead.** Files are
   deleted for exactly one reason — nothing in the reachable set names them — and
   that reason is computed in one place.
+- **Reachability counts live entries only.** A `DELETED` entry keeps nothing; a
+  retained snapshot that still reads the file lists it as live in its own manifests.
 - **A reachable set is all-or-nothing.** Any error anywhere aborts the whole
   computation rather than returning a partial set, because a partial set is
   indistinguishable from a complete one and would license deleting everything it
@@ -158,8 +167,9 @@ encrypted and unreadable — though snapshot expiration still runs, because it
 needs no manifest; decrypting needs a key-management client, and choosing one is
 a key-custody decision that has not been made), **anything but Parquet**,
 **cross-spec rewrites**, **a data file whose columns upstream would misread**
-(that file only; the rest of the table is compacted), **partition names Avro
-cannot carry** and **equality deletes under an all-`void` spec** (upstream drops
+(that file only; the rest of the table is compacted), **an equality delete on a nested or dropped column** (that group only),
+**expiring a format v1 table with tags, branches or a branch retention** (upstream
+drops them on load), **partition names Avro cannot carry** and **equality deletes under an all-`void` spec** (upstream drops
 or misapplies them), **expiring or deleting anything where the table says
 `gc.enabled = false`**, **retention Bergman cannot parse** (from the table or from
 a Polaris policy: the operation is off, never run with a default), and **any

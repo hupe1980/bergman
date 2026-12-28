@@ -69,7 +69,9 @@ const ABSENT: &str = "absent";
 /// other, with no error. Upstream's `PartitionSpec::partition_to_path` is not
 /// injective; the escaping below is what makes this one so.
 pub fn partition_path(spec: &PartitionSpec, schema: &Schema, data: &Struct) -> String {
-    if spec.fields().is_empty() {
+    // A spec whose every field is `void` partitions nothing either: it is what
+    // is left of a v1 spec once its fields were dropped.
+    if spec.is_unpartitioned() {
         return UNPARTITIONED.to_string();
     }
 
@@ -193,19 +195,10 @@ pub struct PartitionHealth {
     pub equality_delete_count: usize,
     /// Rows named by those delete files, positional and equality together.
     pub delete_record_count: u64,
-    /// Rows named by *equality* delete files alone.
-    ///
-    /// Tracked separately from [`Self::delete_record_count`] because the two
-    /// cost different amounts to apply. A positional delete names a row by file
-    /// and offset and becomes a row selection, so the row is never decoded. An
-    /// equality delete has to be matched against the data, which the executor
-    /// does as a hash anti-join — cheap, but the only delete cost that scales
-    /// with the number of delete rows rather than the number of files.
-    #[serde(default)]
-    pub equality_delete_record_count: u64,
     /// Sizes of its live data files, ascending.
     pub file_sizes: Vec<u64>,
-    /// When the newest of its live data files was added, in epoch milliseconds.
+    /// When the newest of its live files, data or delete, was added, in epoch
+    /// milliseconds.
     ///
     /// The signal that a partition is still being written. Compacting the
     /// partition a streamer is appending to is the single most common way to
@@ -231,7 +224,6 @@ impl PartitionHealth {
             position_delete_count: 0,
             equality_delete_count: 0,
             delete_record_count: 0,
-            equality_delete_record_count: 0,
             file_sizes: Vec::new(),
             newest_file_ms: None,
         }
@@ -249,15 +241,6 @@ impl PartitionHealth {
     /// How many of this partition's files are below `threshold`.
     pub fn small_file_count(&self, threshold: u64) -> usize {
         self.file_sizes.iter().filter(|&&s| s < threshold).count()
-    }
-
-    /// How many of this partition's files are above `threshold`.
-    ///
-    /// The half of file-size health a small-file-only compactor forgets. One
-    /// unsplittable file is a task no reader can parallelise, and nothing but a
-    /// rewrite ever splits it.
-    pub fn large_file_count(&self, threshold: u64) -> usize {
-        self.file_sizes.iter().filter(|&&s| s > threshold).count()
     }
 
     /// The files a rewrite would actually read, by size alone.
@@ -613,7 +596,6 @@ mod tests {
         assert_eq!(eligible.count, 1);
         assert_eq!(eligible.oversized, 1);
         assert_eq!(eligible.bytes, 5000);
-        assert_eq!(p.large_file_count(1800), 1);
     }
 
     #[test]

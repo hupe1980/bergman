@@ -95,7 +95,7 @@ the **table's properties and `sort-order`**, and the **Iceberg default** — and
 | 🗜️ | Compaction | Upstream's scan and writers, Bergman's commit layer |
 | 🧽 | Dangling delete-file removal | Bergman's commit layer |
 | 📚 | Manifest rewrite | Bergman's commit layer |
-| ⏳ | Snapshot expiration | Upstream `ExpireSnapshotsAction` |
+| ⏳ | Snapshot expiration | Upstream `ExpireSnapshotsAction` decides, Bergman's commit layer delivers |
 | 🗑️ | Expiration file cleanup | Bergman — upstream leaves it to the caller |
 | 👻 | Orphan-file removal | Bergman's object-store layer — `FileIO` has no `list` |
 
@@ -112,8 +112,8 @@ its row range; deletion vectors are applied and retired by `(path, offset)`.
 🚫 **Refused by name, never guessed at** — in `bergman plan`, the run report and
 `bergman status`: encrypted tables (snapshot expiration still runs), anything but
 Parquet, cross-spec rewrites, a data file whose columns upstream's reader would
-get wrong, deleting from a table with `gc.enabled = false`, and any branch but
-`main`.
+get wrong, deleting from a table with `gc.enabled = false`, expiring a v1 table whose
+tags upstream would drop, and any branch but `main`.
 [Status →](https://hupe1980.github.io/bergman/docs/status/)
 
 🧱 `iceberg::Transaction` cannot express a rewrite, so Bergman builds those commits
@@ -145,7 +145,7 @@ Global flags: `--config`, `--format text|json`, `--audit-log <path>`, `--log <le
 or a table could not be examined.
 
 📡 A daemon started with `--listen` serves `/metrics`, `/health`, `/status` and
-(with `--events`) `/events`. `bergman status --daemon http://host:9090` reads
+(with `--events`) `/events`. `bergman status --daemon host:9090` reads
 `/status` with no config file and no credentials — point it at a pod from your
 laptop. A [Grafana dashboard](packaging/grafana/bergman.json) shows what
 maintenance bought. [Operating →](https://hupe1980.github.io/bergman/docs/operating/)
@@ -168,7 +168,8 @@ maintenance bought. [Operating →](https://hupe1980.github.io/bergman/docs/oper
   a row count outside what the metadata allows stops the commit.
 - 🧩 **A rewrite never drops a delete file another file still needs.**
 - ⚖️ **Commits are compare-and-swap.** A lost one is rebuilt, never re-offered, and
-  one whose answer never arrived is looked up in the table.
+  one whose answer never arrived is looked up in the table. A removed file leaves the
+  record other writers look for before deleting rows from it.
 - 🧾 **Auditable**: `--audit-log` writes JSON Lines, and the list of files is
   written before the first delete.
 - 🤫 **Secrets never reach a log.**
@@ -184,11 +185,11 @@ let config = Config::from_path("bergman.toml")?;
 let bergman = Bergman::new(config).await?;
 
 // Read-only.
-let plan = bergman.plan().await?;
+let plan = bergman.plan().await;
 println!("{} operations", plan.operation_count());
 
 // The first call that writes anything.
-let report = bergman.run(&plan).await?;
+let report = bergman.run(&plan).await;
 ```
 
 ```bash

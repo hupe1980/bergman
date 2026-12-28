@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::{OperationKind, UneventfulReason};
 use crate::policy::{Provenance, TableRef};
-use crate::util::{human_bytes, human_duration};
+use crate::util::{human_bytes, human_duration, human_ratio};
 
 /// What maintenance makes of one table, operation by operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,7 +136,7 @@ impl fmt::Display for Measure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Count(n) => write!(f, "{n}"),
-            Self::Ratio(r) => write!(f, "{:.0}%", r * 100.0),
+            Self::Ratio(r) => f.write_str(&human_ratio(*r)),
             Self::Bytes(b) => f.write_str(&human_bytes(*b)),
             Self::Seconds(s) => f.write_str(&human_duration(Duration::from_secs(*s))),
         }

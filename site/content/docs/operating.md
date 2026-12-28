@@ -79,8 +79,8 @@ schedule is not evaluated on the interval as well.
 | A `schedule` | The tables whose cadence it is |
 | An event | Only the tables it was told about |
 
-Cadences due at the same moment share one cycle. The first interval cycle comes
-one interval after startup.
+Cadences due at the same moment share one cycle. The daemon evaluates the interval
+tables as soon as it starts, so a restart never costs them a cycle.
 
 ```toml
 [[rules]]
@@ -94,7 +94,8 @@ schedule = "0 3 * * 1"         # Mondays at 03:00 UTC, for these
 
 Schedules are read as `crontab` reads them, in **UTC**: `0` and `7` are Sunday,
 and names (`MON-FRI`) work. An expression restricting both the day of the month
-and the weekday is refused, because tools disagree on what it means.
+and the weekday is refused, because tools disagree on what it means. So is one that
+never occurs, such as `0 0 30 2 *`.
 
 ```yaml
 # As a Deployment rather than a CronJob, when you want the metrics endpoint.
@@ -123,7 +124,16 @@ curl -XPOST localhost:9090/events -H 'content-type: application/json' \
 An event cycle plans only the tables it names. Notifications within the debounce
 window collapse into one cycle. Timers still fire: every cadence has an absolute
 due time that only its own cycle advances, so no stream of events can postpone
-one.
+one. While the maintenance window is shut, notifications wait and are worked off when
+it opens.
+
+| Answer | Means |
+|---|---|
+| `202 queued` | The table is waiting for a cycle. Naming it again before then changes nothing |
+| `202 ignored` | An event about something Bergman does not maintain |
+| `400` | The body does not parse, or names a catalog that is not configured |
+| `401` | The [token](#events-token) is missing or wrong |
+| `503` | 10,000 tables are waiting already, or the daemon is stopping. Send it again later |
 
 Bergman carries no NATS or Kafka client; bridge from the bus you run, forwarding
 what it receives.
@@ -183,7 +193,7 @@ next one due, how the last cycle went, and the latest outcome for every table th
 had work or a note. `bergman status` reads it and puts what needs you first:
 
 ```console
-$ bergman status --daemon http://bergman.maintenance:9090
+$ bergman status --daemon bergman.maintenance:9090
 daemon up 3h, 14 cycles finished; next at 11:00 UTC (interval, in 18m)
 last cycle 14 (2 changed tables) at 10:41 UTC: 2 tables, 3 operations succeeded in 12s
 
@@ -201,8 +211,7 @@ maintained
 It needs no configuration file and no credentials, so it works from a laptop
 pointed at a pod (`BERGMAN_DAEMON_URL` sets the address), and `--format json`
 prints exactly what `/status` serves. It exits `2` when an operation failed or was
-refused, something could not be examined, or the last cycle failed outright, so it
-doubles as a check.
+refused or something could not be examined, so it doubles as a check.
 
 A table leaves the list when a cycle that examined it had nothing to say. The board
 lives in memory: a restarted daemon starts empty and fills in on its first cycle.
@@ -213,10 +222,11 @@ you would let someone read the daemon's logs.
 
 ### Windows
 
-With a `maintenance_window` set, the daemon sleeps to the window's edge.
+With a `maintenance_window` set, the daemon sleeps to the window's edge. A cycle that
+finds the window shut starts nothing, and names the window and the tables left waiting.
 `SIGTERM` and Ctrl-C stop it after the cycle in hand; a cycle killed outright
-leaves only unreferenced files, which the orphan scanner reclaims. A failed cycle
-is logged with its trigger and does not stop the daemon.
+leaves only unreferenced files, which the orphan scanner reclaims. A catalog that
+cannot be reached is reported under `could not be examined` and tried again next cycle.
 
 > [!NOTE]
 > Prefer `run` under a scheduler you already operate: a `CronJob` gives you
@@ -235,8 +245,10 @@ max_parallel_tables x max_sort_memory   +   headroom
         4           x      1 GiB        +   ~1 GiB    =  ~5 GiB
 ```
 
-Below the pool size the sort and anti-join spill to disk rather than fail, so
-give the container writable scratch space if you tighten it.
+The sort spills to disk when it reaches the pool, so give the container writable
+scratch space. The keys of the equality deletes that apply to a group are held in
+memory, one row per distinct key; a group whose keys do not fit fails by name. Raise
+`max_sort_memory`, or compact often enough that fewer deletes pile up.
 
 `limits.compaction_parallelism` does not enter that budget — the pool is shared
 across a group's threads. On a CPU-limited container, pin it to the quota:
@@ -282,11 +294,9 @@ A `header.*` property is sent with every catalog request.
 
 **OAuth2 client credentials.** `credential = "client-id:secret"` in
 `[catalogs.properties]`, optionally with `oauth2-server-uri`, `scope`, `audience`
-and `resource` — the properties every Iceberg client reads. The catalog read client
-and Bergman's commit client present the token of **one** token source, which renews on demand
-within a minute of expiry; concurrent requests wait for one renewal. There is no
-timer — see [Long-lived processes](@/docs/library.md#long-lived). A token whose
-lifetime the server does not state is renewed after five minutes.
+and `resource` — the properties every Iceberg client reads. The
+token is [renewed on demand](@/docs/library.md#long-lived), within a minute of
+expiry, or after five minutes when the server states no lifetime.
 
 **Environment.** `token_env` names the variable holding a static bearer token.
 Bergman does not renew a token it was handed.
@@ -351,7 +361,7 @@ deliberately.
 bergman run --audit-log /var/log/bergman.jsonl
 ```
 
-Append-only JSON Lines, flushed per record:
+Append-only JSON Lines, flushed per record. Only `run` and `daemon` write it:
 
 ```json
 {"at":"2026-08-23T02:14:07Z","run_id":"6f2c…","table":"prod.analytics.events",
@@ -367,7 +377,8 @@ absent rather than zero.
 
 Every record names the rule that matched and the measurement that fired.
 Deletion manifests carry the complete file list and are written **before** the
-first delete; if one cannot be written, nothing is deleted.
+first delete; if one cannot be written, nothing is deleted. A compaction deletes
+nothing — the files it replaced stay until their snapshots expire — so it writes none.
 
 ```bash
 # What was deleted last night?
@@ -407,7 +418,8 @@ Do not skip step 4.
 
 The library emits `tracing` spans and installs no subscriber; the binary sets one
 up from `--log`/`BERGMAN_LOG`, writing to stderr so `--format json` on stdout
-stays machine-readable.
+stays machine-readable. `bergman daemon --format json` prints one line per cycle. A
+filter that does not parse is an error rather than silence.
 
 ```bash
 BERGMAN_LOG=info bergman run
@@ -433,6 +445,8 @@ bergman daemon --listen 0.0.0.0:9090
 | `bergman_manifests_merged_total` | catalog, namespace, operation | Manifests a manifest rewrite did away with |
 | `bergman_snapshots_expired_total` | catalog, namespace, operation | Snapshots expired |
 | `bergman_files_deleted_total`, `bergman_deleted_bytes_total` | catalog, namespace, operation | Files removed from storage, and their size. Manifest lists carry no recorded size and count towards the first only |
+| `bergman_unexamined` | — | Tables and namespaces the last cycle could not examine |
+| `bergman_last_cycle_timestamp_seconds` | — | When the last cycle finished. Absent until one has |
 
 `outcome` is `succeeded`, `no-op`, `refused`, `conflicted` or `failed`. Only
 `failed` and `refused` need attention; `conflicted` is maintenance yielding to a
@@ -444,6 +458,10 @@ sum by (namespace, operation) (increase(bergman_operations_total{outcome=~"faile
 
 # Losing to writers repeatedly — the window is probably wrong.
 sum by (namespace) (increase(bergman_operations_total{outcome="conflicted"}[6h])) > 5
+
+# No cycle has finished for two hours, or something cannot be read.
+time() - bergman_last_cycle_timestamp_seconds > 7200
+bergman_unexamined > 0
 ```
 
 ### Grafana dashboard {#grafana}

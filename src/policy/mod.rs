@@ -209,7 +209,8 @@ impl Limits {
         }
         if self.compaction_parallelism == Some(0) {
             return Err(Error::policy(
-                "limits.compaction_parallelism is 0; omit it for the machine's parallelism,                  or set 1 for a single thread",
+                "limits.compaction_parallelism is 0; omit it for the machine's parallelism, \
+                 or set 1 for a single thread",
             ));
         }
         if self.io_concurrency == 0 {
@@ -274,11 +275,39 @@ impl TableRef {
 
 impl std::fmt::Display for TableRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.catalog)?;
-        for part in &self.namespace {
-            write!(f, ".{part}")?;
+        f.write_str(&self.catalog)?;
+        for part in self.namespace.iter().chain([&self.name]) {
+            write!(f, ".{}", part.replace('.', "\\."))?;
         }
-        write!(f, ".{}", self.name)
+        Ok(())
+    }
+}
+
+/// Reads what [`Display`](std::fmt::Display) writes: parts separated by dots,
+/// and a dot inside a name written `\.`, as in a rule's pattern.
+impl std::str::FromStr for TableRef {
+    type Err = Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        let mut parts = vec![String::new()];
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let part = parts.last_mut().expect("never empty");
+            match ch {
+                '\\' if chars.next_if_eq(&'.').is_some() => part.push('.'),
+                '.' => parts.push(String::new()),
+                other => part.push(other),
+            }
+        }
+        if parts.len() < 3 || parts.iter().any(String::is_empty) {
+            return Err(Error::config(format!(
+                "{input:?} is not a table reference; expected catalog.namespace.table, \
+                 with a dot inside a name written \\."
+            )));
+        }
+        let name = parts.pop().expect("at least three");
+        let catalog = parts.remove(0);
+        Ok(Self::new(catalog, parts, name))
     }
 }
 
@@ -539,6 +568,40 @@ impl Config {
             .map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
         Self::from_toml(&text)
     }
+
+    /// Check everything that needs no catalog, and compile the policy.
+    ///
+    /// The engine starts with this and `bergman policy lint` is this, so a
+    /// configuration that lints is one the engine accepts.
+    pub fn validate(&self) -> Result<Policy> {
+        if self.catalogs.is_empty() {
+            return Err(Error::config("no catalogs are configured"));
+        }
+        // The name is the first segment of every `TableRef`, so two catalogs
+        // sharing one would make two different tables share an identity in
+        // plans, audit records and rule matching alike.
+        let mut seen = std::collections::HashSet::new();
+        for catalog in &self.catalogs {
+            catalog.validate()?;
+            if !seen.insert(&catalog.name) {
+                return Err(Error::config(format!(
+                    "catalog name {:?} is used more than once",
+                    catalog.name
+                )));
+            }
+        }
+        Policy::compile(self)
+    }
+
+    /// Rules that name a catalog which is not configured, and so match nothing.
+    ///
+    /// Legal, since one file may serve several deployments, and usually a typo.
+    pub fn rules_without_a_catalog(&self) -> impl Iterator<Item = &str> {
+        self.rules.iter().map(|r| r.pattern.as_str()).filter(|p| {
+            let catalog = p.split('.').next().unwrap_or_default();
+            !catalog.contains(GLOB_CHARS) && !self.catalogs.iter().any(|c| c.name == catalog)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -547,6 +610,50 @@ mod tests {
 
     fn table(name: &str) -> TableRef {
         TableRef::new("prod", ["analytics"], name)
+    }
+
+    #[test]
+    fn a_table_reference_reads_back_as_it_was_written() {
+        for table in [
+            table("events"),
+            TableRef::new("prod", ["a", "b"], "c"),
+            TableRef::new("prod", ["a.b"], "c.d"),
+        ] {
+            assert_eq!(table.to_string().parse::<TableRef>().unwrap(), table);
+        }
+        assert_eq!(
+            TableRef::new("prod", ["ns"], "a.b").to_string(),
+            r"prod.ns.a\.b"
+        );
+        for bad in ["", "prod.events", "prod..events", "prod.ns."] {
+            assert!(bad.parse::<TableRef>().is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_engine_refuses_does_not_validate() {
+        const CATALOG: &str = "[[catalogs]]\nname = \"prod\"\nuri = \"http://localhost\"\n";
+        let validate = |toml: &str| Config::from_toml(toml).unwrap().validate();
+        assert!(validate(CATALOG).is_ok(), "the control");
+        assert!(validate("").is_err(), "no catalog");
+        assert!(
+            validate(&format!("{CATALOG}{CATALOG}")).is_err(),
+            "one name twice"
+        );
+    }
+
+    #[test]
+    fn a_rule_for_a_catalog_that_is_not_configured_is_named() {
+        let config = Config::from_toml(
+            "[[catalogs]]\nname = \"prod\"\nuri = \"http://localhost\"\n\
+             [[rules]]\nmatch = \"prod.a.*\"\n[[rules]]\nmatch = \"prd.**\"\n\
+             [[rules]]\nmatch = \"*.b.*\"\n[[rules]]\nmatch = \"**\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.rules_without_a_catalog().collect::<Vec<_>>(),
+            ["prd.**"]
+        );
     }
 
     #[test]

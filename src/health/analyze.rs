@@ -36,7 +36,11 @@ pub async fn analyze(
     let concurrency = concurrency.max(1);
     let metadata = table.metadata();
 
-    let snapshots = snapshot_health(metadata, now);
+    let mut snapshots = snapshot_health(metadata, now);
+    let hidden_refs = super::hidden_refs(table).await;
+    if hidden_refs.is_none() {
+        snapshots.refs = crate::catalog::read::refs(table).await?.len();
+    }
     let location = metadata.location().to_string();
     let format_version = metadata.format_version();
     let write_format = metadata
@@ -62,6 +66,7 @@ pub async fn analyze(
         misread_partitions: super::misread_partitions(metadata),
         missed_deletes: None,
         gc_disabled: super::gc_disabled_reason(metadata),
+        hidden_refs: hidden_refs.clone(),
     };
 
     // Asked before the manifest list is fetched, so an encrypted table costs
@@ -176,6 +181,7 @@ pub async fn analyze(
         misread_partitions: super::misread_partitions(metadata),
         missed_deletes: super::missed_deletes(table).await?,
         gc_disabled: super::gc_disabled_reason(metadata),
+        hidden_refs: hidden_refs.clone(),
     })
 }
 
@@ -212,6 +218,16 @@ impl ManifestTally {
         let size = data_file.file_size_in_bytes();
         let records = data_file.record_count();
 
+        // A file arrived with the snapshot that added it, and the newest
+        // arrival says whether the partition has settled. Delete files count:
+        // a `MERGE` in progress costs a rewrite its commit as surely as an
+        // append does. An entry whose snapshot is no longer retained carries no
+        // date, which reads as "old enough".
+        if let Some(added_ms) = entry.snapshot_id().and_then(|id| snapshot_times.get(&id)) {
+            partition.newest_file_ms =
+                Some(partition.newest_file_ms.unwrap_or(i64::MIN).max(*added_ms));
+        }
+
         match data_file.content_type() {
             DataContentType::Data => {
                 self.files.data_file_count += 1;
@@ -223,15 +239,6 @@ impl ManifestTally {
                 partition.data_bytes += size;
                 partition.record_count += records;
                 partition.file_sizes.push(size);
-
-                // A file arrived with the snapshot that added it, and the
-                // newest arrival is what says whether the partition has
-                // settled. An entry whose snapshot is no longer retained
-                // carries no date, which reads as "old enough".
-                if let Some(added_ms) = entry.snapshot_id().and_then(|id| snapshot_times.get(&id)) {
-                    partition.newest_file_ms =
-                        Some(partition.newest_file_ms.unwrap_or(i64::MIN).max(*added_ms));
-                }
             }
             DataContentType::PositionDeletes => {
                 self.files.position_delete_count += 1;
@@ -248,7 +255,6 @@ impl ManifestTally {
 
                 partition.equality_delete_count += 1;
                 partition.delete_record_count += records;
-                partition.equality_delete_record_count += records;
             }
         }
     }
@@ -277,7 +283,6 @@ impl ManifestTally {
             target.position_delete_count += incoming.position_delete_count;
             target.equality_delete_count += incoming.equality_delete_count;
             target.delete_record_count += incoming.delete_record_count;
-            target.equality_delete_record_count += incoming.equality_delete_record_count;
             target.file_sizes.extend(incoming.file_sizes);
             target.newest_file_ms = match (target.newest_file_ms, incoming.newest_file_ms) {
                 (Some(a), Some(b)) => Some(a.max(b)),
@@ -306,7 +311,7 @@ fn snapshot_health(metadata: &TableMetadata, now: DateTime<Utc>) -> SnapshotHeal
         count: snapshots.len(),
         current_snapshot_id: metadata.current_snapshot_id(),
         oldest_age,
-        has_main_branch: metadata.snapshot_for_ref("main").is_some(),
+        refs: 0,
         metadata_log_count: metadata.metadata_log().len(),
     }
 }

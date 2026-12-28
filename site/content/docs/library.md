@@ -40,10 +40,10 @@ let bergman = Bergman::new(config).await?;
 
 // Reads only.
 let health = bergman.inspect().await;   // tables, and what could not be examined
-let plan   = bergman.plan().await?;
+let plan   = bergman.plan().await;
 
 // The first call that writes anything.
-let report = bergman.run(&plan).await?;
+let report = bergman.run(&plan).await;
 ```
 
 Scoped siblings — `inspect_matching(pattern)`, `plan_matching(pattern)`,
@@ -52,9 +52,9 @@ read. To scope *which operations* run, filter the plan with
 `MaintenancePlan::retain_operations` (what `bergman run --only` calls):
 
 ```rust
-let mut plan = bergman.plan().await?;
+let mut plan = bergman.plan().await;
 plan.retain_operations(&[OperationKind::RemoveOrphans]);
-let report = bergman.run(&plan).await?;
+let report = bergman.run(&plan).await;
 ```
 
 Any subset is safe; per-table order is preserved.
@@ -231,15 +231,16 @@ let (events, stream) = channel(Duration::from_secs(30));
 
 tokio::spawn(async move {
     while let Some(msg) = subscription.next().await {
-        events.notify(table_from(msg));   // never blocks, never fails
+        if !events.notify(table_from(msg)) {   // never blocks
+            // Too many tables are waiting, or the daemon stopped: redeliver later.
+        }
     }
 });
 
 daemon.run_with_events(on_cycle, Some(stream), shutdown_signal()).await?;
 ```
 
-`notify` returns whether the notification was queued; a full queue drops rather
-than blocks. Without a daemon, `Bergman::plan_tables` plans a named subset.
+A table named twice before its cycle waits once. Without a daemon, `Bergman::plan_tables` plans a named subset.
 
 ### Long-lived processes {#long-lived}
 
@@ -253,8 +254,8 @@ for that one exchange.
 ```rust
 loop {
     // No credential step: a due token is renewed by whichever request needs it.
-    let plan = bergman.plan().await?;
-    let report = bergman.run(&plan).await?;
+    let plan = bergman.plan().await;
+    let report = bergman.run(&plan).await;
     // ...
 }
 ```
@@ -271,16 +272,18 @@ presented as given.
 One error type, which says what to *do*:
 
 ```rust
-match bergman.run(&plan).await {
-    Err(e) if e.is_replan() => { /* the table moved; rebuild the plan */ }
+match bergman.why(&table).await {
+    Ok(why) => println!("{why:?}"),
     Err(e) => match e.disposition() {
+        Disposition::Replan   => { /* the table moved; plan again */ }
         Disposition::Retry    => { /* transient; back off */ }
         Disposition::Terminal => { /* will fail the same way forever */ }
-        Disposition::Replan   => unreachable!(),
     },
-    Ok(report) => { /* per-operation outcomes inside */ }
 }
 ```
+
+`plan` and `run` return no `Result`: one table's failure is not the run's. What went
+wrong is in the report, per operation, and under `unexamined`.
 
 A conflict is `Replan`, never `Retry`: re-submitting a commit computed against a
 moved table can resurrect deleted rows — see

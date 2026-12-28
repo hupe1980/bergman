@@ -14,7 +14,7 @@ use crate::plan::{
     Target, Verdict,
 };
 use crate::policy::{EffectiveCompaction, EffectivePolicy, OrphanMode, Provenance, TableRef};
-use crate::util::{human_bytes, human_duration};
+use crate::util::{human_bytes, human_duration, human_ratio};
 
 /// What the caller knows about a table beyond its metadata.
 ///
@@ -61,7 +61,10 @@ pub fn plan_table(
 /// two readings of this.
 pub(crate) struct Evaluation {
     findings: Vec<(OperationKind, Finding)>,
+    /// Refusals, which `why` shows as verdicts instead.
     notes: Vec<String>,
+    /// What no verdict says, and both readings carry.
+    remarks: Vec<String>,
 }
 
 /// What evaluating one operation found.
@@ -113,7 +116,12 @@ impl Evaluation {
             .into_iter()
             .filter_map(|(_, finding)| finding.outcome.ok())
             .collect();
-        if operations.is_empty() && self.notes.is_empty() {
+        // The policy's own warnings are notes: a property that could not be
+        // read matters just as much on a day with nothing else to do.
+        let mut notes = self.notes;
+        notes.extend(self.remarks);
+        notes.extend(policy.warnings.iter().cloned());
+        if operations.is_empty() && notes.is_empty() {
             return None;
         }
         Some(TablePlan {
@@ -121,7 +129,7 @@ impl Evaluation {
             health: health.clone(),
             policy: Box::new(policy.clone()),
             operations,
-            notes: self.notes,
+            notes,
         })
     }
 
@@ -143,8 +151,24 @@ impl Evaluation {
                     },
                 })
                 .collect(),
-            notes: Vec::new(),
+            notes: self
+                .remarks
+                .into_iter()
+                .chain(policy.warnings.iter().cloned())
+                .collect(),
         }
+    }
+
+    /// Say something no verdict does.
+    pub(crate) fn note(&mut self, remark: String) {
+        self.remarks.push(remark);
+    }
+
+    /// Whether this operation is planned.
+    pub(crate) fn plans(&self, wanted: OperationKind) -> bool {
+        self.findings
+            .iter()
+            .any(|(kind, finding)| *kind == wanted && finding.outcome.is_ok())
     }
 
     /// Whether compaction is due and held back only because every partition it
@@ -213,7 +237,11 @@ pub(crate) fn evaluate(
         ));
     }
 
-    if let Some(reason) = &policy.snapshots.unusable
+    if let Some(reason) = policy
+        .snapshots
+        .unusable
+        .as_ref()
+        .or(health.hidden_refs.as_ref())
         && policy.snapshots.enabled.value
     {
         notes.push(format!("snapshot expiration is refused: {reason}"));
@@ -227,6 +255,7 @@ pub(crate) fn evaluate(
             (OperationKind::RemoveOrphans, orphans),
         ],
         notes,
+        remarks: Vec::new(),
     }
 }
 
@@ -302,11 +331,11 @@ fn judge<'a>(
         ))
     } else if by_deletes {
         Some(format!(
-            "{} of {} rows deleted ({:.0}% ≥ {:.0}%) across {} delete files",
+            "{} of {} rows deleted ({} ≥ {}) across {} delete files",
             partition.delete_record_count,
             partition.record_count,
-            delete_ratio * 100.0,
-            settings.delete_ratio.value * 100.0,
+            human_ratio(delete_ratio),
+            human_ratio(settings.delete_ratio.value),
             partition.delete_file_count(),
         ))
     } else if by_small_files && (by_oversized || output_files < eligible.count) {
@@ -319,11 +348,11 @@ fn judge<'a>(
         // consumed, and retiring a delete file is worth a commit however the
         // file count lands.
         Some(format!(
-            "{small_files} of {} files below {} ({:.0}% ≥ {:.0}%)",
+            "{small_files} of {} files below {} ({} ≥ {})",
             partition.data_file_count,
             human_bytes(small_threshold),
-            small_ratio * 100.0,
-            settings.small_file_ratio.value * 100.0,
+            human_ratio(small_ratio),
+            human_ratio(settings.small_file_ratio.value),
         ))
     } else if by_oversized {
         Some(format!(
@@ -555,8 +584,8 @@ fn plan_compaction(
                     )
                 } else {
                     format!(
-                        "no trigger fired in {} partitions; this one is nearest",
-                        health.partitions.len()
+                        "no trigger fired in {}; this one is nearest",
+                        crate::util::plural(health.partitions.len(), "partition")
                     )
                 };
                 because(judged, Verdict::NotTriggered { reason })
@@ -668,7 +697,12 @@ fn plan_expiration(health: &TableHealth, policy: &EffectivePolicy) -> Finding {
     if !settings.enabled.value {
         return Finding::disabled("snapshots.enabled", &settings.enabled.from);
     }
-    if let Some(reason) = health.gc_disabled.as_ref().or(settings.unusable.as_ref()) {
+    if let Some(reason) = health
+        .gc_disabled
+        .as_ref()
+        .or(settings.unusable.as_ref())
+        .or(health.hidden_refs.as_ref())
+    {
         return Finding::refused(reason.clone());
     }
 
@@ -888,6 +922,7 @@ mod tests {
             misread_partitions: None,
             missed_deletes: None,
             gc_disabled: None,
+            hidden_refs: None,
         }
     }
 
@@ -917,7 +952,7 @@ mod tests {
             count,
             current_snapshot_id: Some(1),
             oldest_age: Some(oldest),
-            has_main_branch: true,
+            refs: 1,
             metadata_log_count: 0,
         }
     }
@@ -929,6 +964,24 @@ mod tests {
         enabled = true
         target_file_size = 1000
     "#;
+
+    #[test]
+    fn a_policy_warning_is_reported_on_a_day_with_nothing_else_to_do() {
+        // A table property Bergman could not read. The control is the same
+        // table without one, which is not in the plan at all.
+        let health = health_with(
+            vec![partition("d=1", &[1000, 1000, 1000, 1000], 100, 0, 0)],
+            snapshots(1, Duration::from_secs(60)),
+        );
+        let mut policy = effective(COMPACT_ON);
+        policy
+            .warnings
+            .push("history.expire.x is not a number".into());
+        let plan = plan_table(&health, &policy, PlanContext::default(), Utc::now())
+            .expect("a warning keeps the table in the plan");
+        assert!(plan.operations.is_empty());
+        assert_eq!(plan.notes, policy.warnings);
+    }
 
     #[test]
     fn healthy_table_gets_no_plan() {

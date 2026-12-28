@@ -11,7 +11,7 @@ Bergman is pre-1.0, built on `iceberg-rust` 0.11.0, and needs Rust 1.95 to build
 | Operation | Built on |
 |---|---|
 | Table health analysis | Manifest metadata only; no data file is opened |
-| Snapshot expiration | Upstream `ExpireSnapshotsAction` |
+| Snapshot expiration | Upstream `ExpireSnapshotsAction` decides, Bergman's commit layer delivers |
 | Expiration file cleanup | Bergman — upstream leaves physical cleanup to a higher layer |
 | Orphan-file removal | Bergman's object-store layer — `FileIO` has no `list` |
 | Manifest rewrite | Bergman's commit layer |
@@ -37,6 +37,8 @@ healthy.
 | **Retention that cannot be parsed** | A malformed `history.expire.*` property, or a Polaris policy Bergman cannot apply. The operation is off, never run with a default |
 | **A v3 table with a partition name Avro cannot carry** | `iceberg` 0.11.0 fails on or misreads its manifests. Snapshot expiration still runs |
 | **Equality deletes under an all-`void` partition spec**, once the table has another spec | They apply to the whole table and `iceberg` 0.11.0 applies them to part of it, so a rewrite would bring deleted rows back |
+| **Expiring a format v1 table with tags, branches or a branch retention** | `iceberg` 0.11.0 drops them when it loads the table, so what they protect would expire. Upgrading to v2 lifts it; everything else runs |
+| **Compacting files with an equality delete on a nested or dropped column** | The delete cannot be applied to the rows a rewrite reads. That file group is refused, and the rest of the table is compacted |
 | **Any branch but `main`** | A commit moving `main` to a snapshot descending from something else is not maintenance |
 | **A v3 data file without lineage columns** | The snapshot producer refuses an added v3 file lacking `_row_id` and `_last_updated_sequence_number`, naming the file |
 
@@ -48,8 +50,6 @@ clustering, rewriting into a different partition spec, OpenTelemetry export
 (the library emits `tracing`), a NATS or Kafka client (notifications arrive over
 HTTP — see [Operating](@/docs/operating.md#reacting-to-commits)), or any query
 API.
-
-Compaction throughput is not measured.
 
 Scale out by running replicas with disjoint `[[rules]]` or disjoint catalog
 `namespaces`; optimistic commits make overlap safe.
@@ -67,16 +67,3 @@ writer. It needs `uv` and is opt-in, outside `just ci`:
 
 PyIceberg 0.12.0 cannot write v3 or read `_row_id`, so row lineage is verified
 with `iceberg-rust`'s reader in the regular suite.
-
-## Where the seam falls
-
-Bergman's [commit layer](@/docs/architecture.md#commit-layer) carries the commits
-Bergman *authors*: compaction,
-dangling-delete removal, manifest rewriting. **Snapshot expiration is upstream's
-action** and commits through `iceberg::Catalog`, so:
-
-- Expiration's commits carry no `X-Request-Id` and sit outside the
-  [audit join](@/docs/rustberg.md#joined-audit-trails). The catalog still
-  authorizes and audits them under the same principal.
-- The catalog client authenticates through Bergman's token source — the same
-  one the commit client uses. See [Credentials](@/docs/operating.md#credentials).

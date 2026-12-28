@@ -15,7 +15,7 @@
 
 mod common;
 
-use bergman::commit::{BranchRetention, SnapshotProducer};
+use bergman::commit::SnapshotProducer;
 use bergman::health::analyze;
 use bergman::ops::reachability;
 use bergman::policy::TableRef;
@@ -210,7 +210,7 @@ async fn live_vectors_are_never_reported_dangling() {
     // vector whose data file is live is never proposed for removal.
     let (fixture, deletes) = v3_with_vectors().await;
     let table = fixture.table();
-    let producer = SnapshotProducer::new(&table, BranchRetention::load(&table).await.unwrap());
+    let producer = SnapshotProducer::new(&table, 8);
 
     // Non-vacuity, and it was a planted violation that asked for it: with the
     // delete commit removed from the fixture, every assertion below still passed
@@ -300,7 +300,7 @@ async fn table_with_a_dead_delete(format: FormatVersion) -> TestTable {
 /// `drop_dangling_deletes` asks, asked directly.
 async fn detects_a_dead_delete(fixture: &TestTable) -> usize {
     let table = fixture.table();
-    let producer = SnapshotProducer::new(&table, BranchRetention::load(&table).await.unwrap());
+    let producer = SnapshotProducer::new(&table, 8);
     producer
         .dangling_delete_files(&std::collections::HashSet::new())
         .await

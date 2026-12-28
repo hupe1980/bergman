@@ -15,18 +15,14 @@
 //! `RewriteManifests` does. A query skips a manifest by its partition *summary*;
 //! packing in arrival order gives every manifest a summary spanning the table.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
 
-use iceberg::spec::{
-    DataContentType, FormatVersion, ManifestEntry, ManifestFile, ManifestStatus,
-    ManifestWriterBuilder, Operation, PartitionSpec, Summary,
-};
+use iceberg::spec::{ManifestContentType, ManifestEntryRef, Operation, PartitionSpec, Summary};
 use iceberg::table::Table;
-use uuid::Uuid;
 
-use crate::commit::{BranchRetention, SnapshotProducer};
-use crate::error::{Error, Result};
+use crate::commit::SnapshotProducer;
+use crate::commit::snapshot::{Counts, LoadedManifest};
+use crate::error::Result;
 use crate::ops::{MAX_COMMIT_ATTEMPTS, OpEnv, retry_delay};
 use crate::plan::{Changes, OperationResult};
 use crate::policy::EffectiveManifests;
@@ -86,27 +82,16 @@ async fn attempt_rewrite(
         });
     };
 
-    let retention = BranchRetention::load(table).await?;
-    let producer = SnapshotProducer::new(table, retention);
-    let snapshot_id = producer.snapshot_id();
+    let producer = SnapshotProducer::new(table, env.io_concurrency);
     let loaded = producer.load_manifests(parent).await?;
 
     let target = settings.target_size.value;
     let before = loaded.len();
-    let bytes_before: u64 = loaded
-        .iter()
-        .map(|m| m.file.manifest_length.max(0) as u64)
-        .sum();
+    let bytes_before: u64 = loaded.iter().map(length).sum();
 
     // Only the undersized manifests are worth touching. Rewriting one that is
-    // already at target reads and writes it for no gain — and a rewrite that
-    // achieves nothing still costs a snapshot, which is the opposite of the
-    // problem being solved.
-    let undersized = loaded
-        .iter()
-        .filter(|m| (m.file.manifest_length.max(0) as u64) < target)
-        .count();
-
+    // already at target reads and writes it for no gain.
+    let undersized = loaded.iter().filter(|m| length(m) < target).count();
     if undersized < settings.min_count_to_merge.value {
         return Ok(OperationResult::NoOp {
             detail: format!(
@@ -117,52 +102,55 @@ async fn attempt_rewrite(
         });
     }
 
-    // Manifests already at target are carried through untouched — their bytes
-    // are not rewritten, only their reference in the new manifest list.
-    let mut manifests: Vec<ManifestFile> = loaded
-        .iter()
-        .filter(|m| (m.file.manifest_length.max(0) as u64) >= target)
-        .map(|m| m.file.clone())
-        .collect();
-
-    // The rule that matters: entries are bucketed by (spec, content) before
-    // anything is packed, so a manifest never mixes partition specs.
-    let mut buckets: BTreeMap<(i32, ManifestKind), Vec<Arc<ManifestEntry>>> = BTreeMap::new();
+    let mut manifests = Vec::new();
+    let mut buckets: BTreeMap<(i32, bool), Vec<&LoadedManifest>> = BTreeMap::new();
     for m in &loaded {
-        if (m.file.manifest_length.max(0) as u64) >= target {
+        if m.entries.is_empty() {
+            // Only the record of what an earlier snapshot removed.
+        } else if length(m) >= target {
+            manifests.push(m.file.clone());
+        } else {
+            let is_deletes = m.file.content == ManifestContentType::Deletes;
+            buckets
+                .entry((m.file.partition_spec_id, is_deletes))
+                .or_default()
+                .push(m);
+        }
+    }
+
+    // Decided before anything is written: a rewrite that turns out not to help
+    // would otherwise leave its manifests behind, every cycle.
+    let mut packs = Vec::new();
+    for ((spec_id, is_deletes), members) in buckets {
+        if let [only] = members[..] {
+            manifests.push(only.file.clone());
             continue;
         }
-        for entry in &m.entries {
-            // `Deleted` entries are history, not content. Carrying them forward
-            // would resurrect files the table no longer has; dropping them is
-            // exactly what a rewrite is for. (`load_manifests` already filters
-            // them; this is the second half of the same rule, stated where it
-            // is read.)
-            if entry.status() == ManifestStatus::Deleted {
-                continue;
-            }
-            let kind = match entry.content_type() {
-                DataContentType::Data => ManifestKind::Data,
-                _ => ManifestKind::Deletes,
-            };
-            buckets
-                .entry((m.file.partition_spec_id, kind))
-                .or_default()
-                .push(Arc::new(entry.clone()));
-        }
+        let content = if is_deletes {
+            ManifestContentType::Deletes
+        } else {
+            ManifestContentType::Data
+        };
+        let mut entries: Vec<ManifestEntryRef> = members
+            .iter()
+            .flat_map(|m| m.entries.iter().cloned())
+            .collect();
+        cluster_by_partition(
+            &mut entries,
+            &producer.spec_for(spec_id)?,
+            table.metadata().current_schema(),
+        );
+        // Rounded down, so that each manifest comes out at the target or above
+        // and the next cycle leaves it alone.
+        let bytes = producer.measure(&entries, spec_id, content).await?;
+        let count = (bytes / target.max(1)).clamp(1, entries.len() as u64) as usize;
+        packs.push((spec_id, content, entries, count));
     }
 
-    for ((spec_id, kind), mut entries) in buckets {
-        let spec = producer.spec_for(spec_id)?;
-        cluster_by_partition(&mut entries, &spec, table.metadata().current_schema());
-        manifests.extend(write_packed(table, snapshot_id, &entries, target, kind, &spec).await?);
-    }
-
-    let after = manifests.len();
+    let kept = manifests.len();
+    let after = kept + packs.iter().map(|(.., count)| count).sum::<usize>();
     if after >= before {
-        // Bin-packing did not help — the entries are large enough that the same
-        // number of manifests comes out. Committing anyway would add a snapshot
-        // for nothing, every cycle, forever.
+        // Committing anyway would add a snapshot for nothing, every cycle.
         return Ok(OperationResult::NoOp {
             detail: format!(
                 "re-packing {before} manifests would produce {after}; not worth a commit"
@@ -170,23 +158,30 @@ async fn attempt_rewrite(
         });
     }
 
+    let mut processed = 0;
+    for (spec_id, content, entries, count) in &packs {
+        processed += entries.len();
+        for chunk in entries.chunks(entries.len().div_ceil(*count)) {
+            manifests.push(producer.write_carried(chunk, *spec_id, *content).await?);
+        }
+    }
+    let after = manifests.len();
+
+    let mut summary = Counts::of(&loaded, &HashSet::new()).totals(0, 0, 0);
+    for (key, count) in [
+        ("manifests-created", after - kept),
+        ("manifests-kept", kept),
+        ("manifests-replaced", before - kept),
+        ("entries-processed", processed),
+    ] {
+        summary.insert(key.into(), count.to_string());
+    }
     let summary = Summary {
         // `replace`: the rows are untouched and only their metadata layout
         // differs. Anything else would tell downstream consumers the data
         // changed.
         operation: Operation::Replace,
-        additional_properties: std::collections::HashMap::from([
-            ("manifests-replaced".to_string(), undersized.to_string()),
-            (
-                "manifests-kept".to_string(),
-                (before - undersized).to_string(),
-            ),
-            ("engine-name".to_string(), "bergman".to_string()),
-            (
-                "engine-version".to_string(),
-                env!("CARGO_PKG_VERSION").to_string(),
-            ),
-        ]),
+        additional_properties: summary,
     };
 
     let (requirements, updates) = producer.install(Some(parent), manifests, summary).await?;
@@ -213,10 +208,9 @@ async fn attempt_rewrite(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ManifestKind {
-    Data,
-    Deletes,
+/// A manifest's size, which the spec stores signed.
+fn length(manifest: &LoadedManifest) -> u64 {
+    manifest.file.manifest_length.max(0) as u64
 }
 
 /// Sort entries so that each packed manifest covers a narrow range of
@@ -229,18 +223,18 @@ enum ManifestKind {
 /// entries keep commit order, and so the locality of a table written in time
 /// order.
 fn cluster_by_partition(
-    entries: &mut [Arc<ManifestEntry>],
+    entries: &mut [ManifestEntryRef],
     spec: &PartitionSpec,
     schema: &iceberg::spec::Schema,
 ) {
     // Rendered once per entry rather than inside the comparator: a sort does
     // O(n log n) comparisons and rendering a partition tuple is not free.
-    let mut keyed: Vec<(String, Arc<ManifestEntry>)> = entries
+    let mut keyed: Vec<(String, ManifestEntryRef)> = entries
         .iter()
         .map(|entry| {
             (
                 crate::health::partition_path(spec, schema, entry.data_file().partition()),
-                Arc::clone(entry),
+                entry.clone(),
             )
         })
         .collect();
@@ -252,151 +246,16 @@ fn cluster_by_partition(
     }
 }
 
-/// Bin-pack manifest entries into manifests of roughly `target` bytes.
-///
-/// `spec` is the partition spec every entry in `entries` was written under —
-/// the caller has already bucketed by it, because writing them under any other
-/// re-interprets their partition tuples.
-async fn write_packed(
-    table: &Table,
-    snapshot_id: i64,
-    entries: &[Arc<ManifestEntry>],
-    target: u64,
-    kind: ManifestKind,
-    spec: &PartitionSpec,
-) -> Result<Vec<ManifestFile>> {
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let metadata = table.metadata();
-    let format_version = metadata.format_version();
-
-    if kind == ManifestKind::Deletes && format_version == FormatVersion::V1 {
-        return Err(Error::metadata(
-            table.identifier().to_string(),
-            "format v1 table carries delete files",
-        ));
-    }
-
-    // A manifest entry is metadata, not the file it describes, so its on-disk
-    // cost has nothing to do with `file_size_in_bytes`. This is an estimate of
-    // the Avro record: identity, partition tuple, and the per-column bounds and
-    // counts, which dominate. Being approximate is fine — the target is itself
-    // a heuristic, and the failure mode of a bad estimate is a manifest that is
-    // somewhat off target rather than anything incorrect.
-    let per_entry = estimated_entry_bytes(metadata);
-    let entries_per_manifest = (target / per_entry).max(1) as usize;
-
-    let mut manifests = Vec::new();
-    for chunk in entries.chunks(entries_per_manifest) {
-        let location = format!(
-            "{}/{snapshot_id}-m-{}-{}-{}.avro",
-            crate::commit::metadata_dir(metadata),
-            match kind {
-                ManifestKind::Data => "data",
-                ManifestKind::Deletes => "delete",
-            },
-            spec.spec_id(),
-            Uuid::new_v4()
-        );
-        let output = table
-            .file_io()
-            .new_output(&location)
-            .map_err(|e| Error::Storage(Box::new(e)))?;
-
-        let builder = ManifestWriterBuilder::new(
-            output,
-            Some(snapshot_id),
-            metadata.current_schema().clone(),
-            spec.clone(),
-        );
-        let mut writer = match (kind, format_version) {
-            (ManifestKind::Data, FormatVersion::V1) => builder.build_v1(),
-            (ManifestKind::Data, FormatVersion::V2) => builder.build_v2_data(),
-            (ManifestKind::Deletes, FormatVersion::V2) => builder.build_v2_deletes(),
-            // Entries carry their materialized `first_row_id` (see
-            // `crate::catalog::read`), so the fresh range the manifest list
-            // assigns this manifest renumbers none of their rows.
-            (ManifestKind::Data, FormatVersion::V3) => builder.build_v3_data(),
-            (ManifestKind::Deletes, FormatVersion::V3) => builder.build_v3_deletes(),
-            // A v1 table cannot hold delete files; checked above, and an error
-            // rather than a panic because this is somebody else's metadata.
-            (ManifestKind::Deletes, FormatVersion::V1) => {
-                return Err(Error::metadata(
-                    table.identifier().to_string(),
-                    "format v1 table carries delete files",
-                ));
-            }
-        };
-
-        for entry in chunk {
-            // Every entry keeps its original snapshot id and sequence numbers.
-            // A manifest rewrite must be invisible to readers: stamping this
-            // snapshot's numbers on the entries would make untouched data files
-            // appear newer than the delete files that apply to them, which
-            // resurrects deleted rows.
-            writer
-                .add_existing_file(
-                    entry.data_file().clone(),
-                    entry.snapshot_id().unwrap_or(snapshot_id),
-                    entry.sequence_number().unwrap_or(0),
-                    entry.file_sequence_number,
-                )
-                .map_err(|e| Error::Storage(Box::new(e)))?;
-        }
-
-        manifests.push(
-            writer
-                .write_manifest_file()
-                .await
-                .map_err(|e| Error::Storage(Box::new(e)))?,
-        );
-    }
-
-    Ok(manifests)
-}
-
-/// A rough per-entry size, used only to decide how many entries fit a manifest.
-fn estimated_entry_bytes(metadata: &iceberg::spec::TableMetadata) -> u64 {
-    // Fixed overhead for identity and the partition tuple, plus per-column
-    // bounds and counts — which is what actually grows a manifest on a wide
-    // table, and the reason a fixed guess would be badly wrong for one.
-    const BASE: u64 = 256;
-    const PER_COLUMN: u64 = 48;
-
-    let columns = metadata.current_schema().as_struct().fields().len() as u64;
-    BASE + columns * PER_COLUMN
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use iceberg::spec::{DataContentType, ManifestEntry, ManifestStatus};
+
     use super::*;
 
-    #[test]
-    fn entry_size_grows_with_column_count() {
-        // A 200-column table's manifest entries are far bigger than a
-        // 3-column table's, and packing both to the same entry count would put
-        // one badly off target.
-        //
-        // Asserted through the arithmetic rather than a `TableMetadata`
-        // fixture, which cannot be built without a full schema.
-        let narrow = 256 + 3 * 48;
-        let wide = 256 + 200 * 48;
-        assert!(wide > narrow * 20);
-    }
-
-    #[test]
-    fn entries_per_manifest_is_at_least_one() {
-        // A target smaller than a single entry must still produce a manifest
-        // rather than dividing to zero and looping forever.
-        let target: u64 = 10;
-        let per_entry: u64 = 1000;
-        assert_eq!((target / per_entry).max(1), 1);
-    }
-
     /// A manifest entry naming a file in a partition, for the clustering test.
-    fn entry(partition_value: i32, path: &str) -> Arc<ManifestEntry> {
+    fn entry(partition_value: i32, path: &str) -> ManifestEntryRef {
         use iceberg::spec::{DataFileBuilder, DataFileFormat, Literal, Struct};
 
         let data_file = DataFileBuilder::default()
@@ -505,27 +364,5 @@ mod tests {
             vec!["z.parquet", "a.parquet", "m.parquet"],
             "one partition's entries must not be reordered"
         );
-    }
-
-    #[test]
-    fn entries_bucket_by_spec_and_content_before_packing() {
-        // The rule that matters, exercised on the bucket key itself: two specs
-        // and two content types make four buckets, never one. A manifest that
-        // mixed them would re-interpret partition tuples against the wrong
-        // spec, and nothing would fail — queries would just start pruning the
-        // wrong files.
-        let mut buckets: BTreeMap<(i32, ManifestKind), usize> = BTreeMap::new();
-        for key in [
-            (0, ManifestKind::Data),
-            (0, ManifestKind::Deletes),
-            (1, ManifestKind::Data),
-            (1, ManifestKind::Deletes),
-            (0, ManifestKind::Data),
-        ] {
-            *buckets.entry(key).or_default() += 1;
-        }
-
-        assert_eq!(buckets.len(), 4);
-        assert_eq!(buckets[&(0, ManifestKind::Data)], 2);
     }
 }

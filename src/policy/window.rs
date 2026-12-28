@@ -109,8 +109,9 @@ pub fn next_open(window: &MaintenanceWindow, now: DateTime<Utc>) -> DateTime<Utc
     let local = now.with_timezone(&window.timezone);
     let today = local.date_naive();
 
-    // At most two candidates matter: the window's start today, and tomorrow's.
-    for days in 0..=1 {
+    // Today's start or tomorrow's, except that a window lying wholly inside an
+    // hour the clocks skip does not open that day.
+    for days in 0..=2 {
         let Some(date) = today.checked_add_signed(chrono::Duration::days(days)) else {
             break;
         };
@@ -127,7 +128,7 @@ pub fn next_open(window: &MaintenanceWindow, now: DateTime<Utc>) -> DateTime<Utc
         });
         if let Some(candidate) = first {
             let candidate = candidate.with_timezone(&Utc);
-            if candidate > now {
+            if candidate > now && window.contains(candidate) {
                 return candidate;
             }
         }
@@ -233,6 +234,16 @@ mod tests {
         let evening = Utc.with_ymd_and_hms(2026, 3, 28, 20, 0, 0).unwrap();
         let opens = next_open(&window, evening);
         assert_eq!(opens, Utc.with_ymd_and_hms(2026, 3, 29, 1, 0, 0).unwrap());
+        assert!(window.contains(opens));
+    }
+
+    #[test]
+    fn a_window_lying_wholly_in_the_skipped_hour_opens_the_next_day() {
+        // Waking at 03:00, when it is already shut, would spend the cycle.
+        let window = MaintenanceWindow::parse("02:15-02:45 Europe/Berlin").unwrap();
+        let evening = Utc.with_ymd_and_hms(2026, 3, 28, 20, 0, 0).unwrap();
+        let opens = next_open(&window, evening);
+        assert_eq!(opens, Utc.with_ymd_and_hms(2026, 3, 30, 0, 15, 0).unwrap());
         assert!(window.contains(opens));
     }
 }

@@ -80,11 +80,13 @@ its live files is inside the outer table's location and unreachable from its
 metadata — an orphan by definition, and wrong. Bergman refuses the scan:
 
 ```
-remove-orphans refused on prod.db.warehouse: table "s3://lake/wh/db/events"
-lives inside this table's location "s3://lake/wh/db"; its live files would look
+remove-orphans refused on prod.db.warehouse: a table at "s3://lake/wh/db/events"
+lives in this table's location "s3://lake/wh/db"; its live files would look
 like orphans here. Move one of the two, or exclude this table from orphan
 removal.
 ```
+
+Two tables registered at the *same* location are refused the same way.
 
 It is checked two ways. The first consults the locations of tables Bergman has
 examined this cycle, and can refuse before listing — but misses tables that are
@@ -183,8 +185,8 @@ else reclaims.
 Everything from **all retained snapshots**, not only the current one:
 
 - data and delete files — including Puffin files holding v3 deletion vectors —
-  from every manifest of every retained snapshot, **including entries marked
-  `DELETED`**, which an older retained snapshot still reads
+  that is live in any manifest of any retained snapshot. An entry marked `DELETED`
+  keeps nothing: a snapshot that still reads the file lists it as live
 - manifests and manifest lists
 - statistics and partition-statistics files
 - every `metadata.json` the metadata log names, plus the current one
@@ -204,43 +206,17 @@ min_interval = "24h"   # the default
 
 The interval applies **within one process**: a one-shot `bergman run` always
 scans, and a long-lived `bergman daemon` throttles itself. Nothing is
-persisted; a restart costs one extra listing.
+persisted; a restart costs one extra listing. A scan that was refused or failed is
+not repeated before the interval is over either, and until then every cycle notes on
+the table why the last one did not finish.
 
 ## The audit trail
 
-The complete deletion list is written **before the first delete**, so a crash
-mid-deletion leaves a record of what was about to go. If the record cannot be
-written, nothing is deleted:
-
-```bash
-bergman run --audit-log /var/log/bergman.jsonl
-```
-
-```json
-{"at":"2026-08-23T02:14:07Z","run_id":"6f2c…","table":"prod.analytics.events",
- "operation":"remove-orphans","matched_rule":"prod.analytics.**",
- "reason":"scan s3://lake/warehouse/analytics/events and delete files older than 7d…",
- "result":{"result":"succeeded","detail":"deleting 1284 files"},
- "deleted_files":["s3://lake/warehouse/analytics/events/data/00042-…parquet", …]}
-```
+With `--audit-log`, the complete deletion list is written **before the first
+delete**, so a crash leaves a record of what was about to go. If it cannot be
+written, nothing is deleted. [Record format →](@/docs/operating.md#the-audit-trail)
 
 ## Approval gates
 
-```rust
-#[async_trait::async_trait]
-impl MaintenanceObserver for RequireSignoff {
-    async fn operation_starting(&self, ctx: OperationContext<'_>) -> bool {
-        ctx.kind != OperationKind::RemoveOrphans || self.approved(ctx.table).await
-    }
-}
-```
-
-Returning `false` vetoes the operation, reported as **refused**. See
-[Library](@/docs/library.md#observers).
-
-## Relationship to expiration
-
-Upstream's `ExpireSnapshotsAction` does not delete the files it makes
-unreachable. Either set `snapshots.delete_files = true` to reclaim them during
-expiration, or leave it off and let this scanner reclaim them after the grace
-period. Both share the same containment and normalization rules.
+An embedding service can hold back a scan until somebody approves it: see
+[Approval gates](@/docs/library.md#approval-gates).

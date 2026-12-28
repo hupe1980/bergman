@@ -45,13 +45,10 @@ pub struct DaemonStatus {
 }
 
 impl DaemonStatus {
-    /// Whether a cycle failed outright, a table has a failed or refused
-    /// operation, or something could not be examined. Notes do not count, as
-    /// they do not fail `bergman run`.
+    /// Whether a table has a failed or refused operation, or something could not
+    /// be examined. Notes do not count, as they do not fail `bergman run`.
     pub fn needs_attention(&self) -> bool {
-        !self.unexamined.is_empty()
-            || self.last_cycle.as_ref().is_some_and(|c| c.error.is_some())
-            || self.tables.iter().any(TableStatus::needs_attention)
+        !self.unexamined.is_empty() || self.tables.iter().any(TableStatus::needs_attention)
     }
 }
 
@@ -84,16 +81,14 @@ pub struct CycleRecord {
     pub trigger: String,
     /// When it finished.
     pub finished_at: DateTime<Utc>,
-    /// The run report's one-line summary, when the cycle produced one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Why the cycle produced no report — an unreachable catalog, say. Nothing
-    /// was examined, so the tables are what earlier cycles found.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    /// Tables the cycle's byte budget pushed to a later one.
+    /// The run report's one-line summary.
+    pub summary: String,
+    /// Tables whose work was pushed to a later cycle, in whole or in part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<TableRef>,
+    /// The maintenance window, when it was shut and nothing ran for that reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_window: Option<String>,
 }
 
 /// One table's latest outcome, and which cycle produced it.
@@ -195,28 +190,11 @@ impl StatusBoard {
         number: u64,
         trigger: &Trigger,
         covered: impl Fn(&TableRef) -> bool,
-        outcome: Result<&RunReport, String>,
+        report: &RunReport,
     ) {
         let mut board = self.write();
         board.running = None;
         board.cycles = number;
-
-        let report = match outcome {
-            Ok(report) => report,
-            Err(error) => {
-                // Nothing was examined: clearing the board would make an
-                // unreachable catalog look like a healthy warehouse.
-                board.last_cycle = Some(CycleRecord {
-                    number,
-                    trigger: trigger.to_string(),
-                    finished_at: Utc::now(),
-                    summary: None,
-                    error: Some(error),
-                    deferred: Vec::new(),
-                });
-                return;
-            }
-        };
 
         // Forget only what this cycle examined. The budget stopped short of
         // a deferred table, and an unreadable one was never looked at, so an
@@ -255,9 +233,9 @@ impl StatusBoard {
             number,
             trigger: trigger.to_string(),
             finished_at: report.finished_at,
-            summary: Some(report.to_string()),
-            error: None,
+            summary: report.to_string(),
             deferred: report.deferred.clone(),
+            outside_window: report.outside_window.clone(),
         });
     }
 
@@ -312,6 +290,7 @@ mod tests {
             finished_at: now,
             tables,
             deferred: Vec::new(),
+            outside_window: None,
             unexamined: Vec::new(),
         }
     }
@@ -319,12 +298,7 @@ mod tests {
     /// A board on which `prod.db.a` was refused by the first, full cycle.
     fn board_with_a_refusal() -> StatusBoard {
         let board = StatusBoard::new();
-        board.finished(
-            1,
-            &interval(),
-            |_| true,
-            Ok(&report(vec![refused(&t("a"))])),
-        );
+        board.finished(1, &interval(), |_| true, &report(vec![refused(&t("a"))]));
         assert!(board.snapshot().needs_attention());
         board
     }
@@ -339,7 +313,7 @@ mod tests {
             2,
             &Trigger::Event { tables: 1 },
             |table| *table == t("a"),
-            Ok(&report(vec![])),
+            &report(vec![]),
         );
         let status = board.snapshot();
         assert!(status.tables.is_empty(), "{status:?}");
@@ -355,7 +329,7 @@ mod tests {
             2,
             &Trigger::Event { tables: 1 },
             |table| *table == t("b"),
-            Ok(&report(vec![])),
+            &report(vec![]),
         );
         let status = board.snapshot();
         assert_eq!(status.tables.len(), 1);
@@ -370,13 +344,13 @@ mod tests {
             1,
             &interval(),
             |_| true,
-            Ok(&report(vec![refused(&t("a")), refused(&t("b"))])),
+            &report(vec![refused(&t("a")), refused(&t("b"))]),
         );
         board.finished(
             2,
             &Trigger::Timer([Cadence::Cron("0 3 * * *".into())].into()),
             |table| *table == t("a"),
-            Ok(&report(vec![])),
+            &report(vec![]),
         );
         let left: Vec<_> = board
             .snapshot()
@@ -394,7 +368,7 @@ mod tests {
         let board = board_with_a_refusal();
         let mut r = report(vec![]);
         r.deferred.push(t("a"));
-        board.finished(2, &interval(), |_| true, Ok(&r));
+        board.finished(2, &interval(), |_| true, &r);
         let status = board.snapshot();
         assert_eq!(status.tables.len(), 1);
         assert_eq!(status.last_cycle.unwrap().deferred, vec![t("a")]);
@@ -411,7 +385,7 @@ mod tests {
         let board = board_with_a_refusal();
         let mut r = report(vec![]);
         r.unexamined = vec![namespace, Unexamined::table(&t("b"), "bad metadata")];
-        board.finished(2, &interval(), |_| true, Ok(&r));
+        board.finished(2, &interval(), |_| true, &r);
 
         let status = board.snapshot();
         assert!(status.needs_attention());
@@ -427,27 +401,32 @@ mod tests {
             3,
             &Trigger::Event { tables: 1 },
             |table| *table == t("b"),
-            Ok(&report(vec![])),
+            &report(vec![]),
         );
         assert_eq!(board.snapshot().unexamined.len(), 1);
 
         // A timer that listed it again and found nothing wrong clears both.
-        board.finished(4, &interval(), |_| true, Ok(&report(vec![])));
+        board.finished(4, &interval(), |_| true, &report(vec![]));
         assert!(!board.snapshot().needs_attention());
     }
 
     #[test]
-    fn a_failed_cycle_keeps_the_tables_and_demands_attention() {
-        // An unreachable catalog examined nothing. A board that cleared itself
-        // would turn an outage into a warehouse that looks healthy.
+    fn an_unreachable_catalog_keeps_the_tables_and_demands_attention() {
+        // Nothing was examined. A board that cleared itself would turn an
+        // outage into a warehouse that looks healthy.
         let board = board_with_a_refusal();
-        board.finished(2, &interval(), |_| true, Err("catalog unreachable".into()));
+        let mut r = report(vec![]);
+        r.unexamined = vec![Unexamined {
+            catalog: "prod".into(),
+            namespace: Vec::new(),
+            table: None,
+            error: "connection refused".into(),
+        }];
+        board.finished(2, &interval(), |_| true, &r);
         let status = board.snapshot();
         assert_eq!(status.cycles, 2);
         assert_eq!(status.tables.len(), 1);
-        let last = status.last_cycle.as_ref().unwrap();
-        assert_eq!(last.error.as_deref(), Some("catalog unreachable"));
-        assert!(last.summary.is_none());
+        assert!(status.needs_attention());
     }
 
     #[test]
@@ -459,7 +438,7 @@ mod tests {
         assert_eq!(status.running.as_ref().map(|r| r.number), Some(1));
         assert!(status.next.is_none(), "a started cycle is no longer next");
 
-        board.finished(1, &interval(), |_| true, Ok(&report(vec![])));
+        board.finished(1, &interval(), |_| true, &report(vec![]));
         assert!(board.snapshot().running.is_none());
     }
 

@@ -206,3 +206,129 @@ async fn rows_land_in_the_partition_they_came_from() {
         );
     }
 }
+
+/// Compact every partition the analyzer names, under the test policy.
+async fn compact_all(fixture: &TestTable) -> OperationResult {
+    let table = fixture.table();
+    let table_ref = TableRef::new("prod", ["db"], "events");
+    let loader = fixture.loader();
+    let env = common::op_env(
+        &table,
+        &fixture.ident,
+        &loader,
+        fixture.committer.as_ref(),
+        OperationContext {
+            run_id: "test",
+            table: &table_ref,
+            kind: OperationKind::Compact,
+            matched_rule: "prod.db.events",
+            reason: "test",
+        },
+    );
+    compact::run(&env, &settings(), &planned_partitions(fixture).await)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_table_whose_partition_fields_are_all_void_is_compacted() {
+    // What is left of a v1 table's spec after its last partition field was
+    // dropped. The plan and the executor each decide what such a file's
+    // partition is called, and a table on which they differ is planned every
+    // cycle and never compacted.
+    let fixture = TestTable::partitioned_as("id_part", iceberg::spec::Transform::Void).unwrap();
+    for name in ["a", "b", "c"] {
+        let file = fixture.write_data_file(&[(1, name)]).await.unwrap();
+        fixture.append(vec![file]).await.unwrap();
+    }
+
+    let result = compact_all(&fixture).await;
+    assert!(
+        matches!(result, OperationResult::Succeeded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(live_data_files(&fixture.table()).await.unwrap().len(), 1);
+    assert_eq!(read_all(&fixture.table()).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_position_delete_for_a_file_that_is_gone_is_retired() {
+    // Written by an engine that replaced the data file and left the delete.
+    // Older files still live beside it, so its sequence number alone does not
+    // say that it is dead; the file it names does. Left in place it counts
+    // toward the delete trigger every cycle.
+    use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat, Struct};
+
+    let delete_for = |target: &str| {
+        DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path(format!("{target}.deletes.parquet"))
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .record_count(1)
+            .file_size_in_bytes(100)
+            .referenced_data_file(Some(target.to_string()))
+            .build()
+            .unwrap()
+    };
+    let dangling = |fixture: &TestTable, applied: Vec<String>| {
+        let table = fixture.table();
+        async move {
+            bergman::commit::SnapshotProducer::new(&table, 8)
+                .dangling_delete_files(&applied.into_iter().collect())
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+
+    for (live, expected) in [(true, 0), (false, 1)] {
+        let fixture = TestTable::new().unwrap();
+        let file = fixture.write_data_file(&[(1, "a")]).await.unwrap();
+        let target = if live {
+            file.file_path().to_string()
+        } else {
+            format!("{}/data/replaced.parquet", fixture.location())
+        };
+        fixture.append(vec![file]).await.unwrap();
+        fixture
+            .append_deletes(vec![delete_for(&target)])
+            .await
+            .unwrap();
+        assert_eq!(
+            dangling(&fixture, Vec::new()).await,
+            expected,
+            "the file it names is live: {live}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_partition_still_receiving_deletes_has_not_settled() {
+    // Ten-day-old data, and in one case a delete written just now: a `MERGE`
+    // at work moves the table under a rewrite as surely as an append does.
+    for deletes in [false, true] {
+        let fixture = TestTable::new().unwrap();
+        let file = fixture
+            .write_data_file(&[(1, "a"), (2, "b")])
+            .await
+            .unwrap();
+        fixture.append(vec![file]).await.unwrap();
+        fixture
+            .committer
+            .age_snapshots(1, chrono::Duration::days(10));
+        if deletes {
+            let delete = fixture.write_equality_delete(&[1]).await.unwrap();
+            fixture.append_deletes(vec![delete]).await.unwrap();
+        }
+        let now = chrono::Utc::now();
+        let table_ref = TableRef::new("prod", ["db"], "events");
+        let health = bergman::health::analyze(&table_ref, &fixture.table(), 8 << 20, now, 8)
+            .await
+            .unwrap();
+        let settled = health.partitions[0]
+            .has_settled(std::time::Duration::from_secs(3600), now.timestamp_millis());
+        assert_eq!(settled, !deletes);
+    }
+}
